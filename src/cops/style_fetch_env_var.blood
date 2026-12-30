@@ -4,557 +4,235 @@ pub const COP_NAME: str = "Style/FetchEnvVar"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFetchEnvVar), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03), 5 repos src/default, rubocop spec suite; DefaultToNil true/false, AllowedVariables (ASCII, non-ASCII), TargetRubyVersion 2.7/3.2/3.3/3.4 and ParserEngine parser_prism on the default repos; edge cases (||/&&/op-assign, flags in if/unless/ternary/guards, =~ and match_with_lvasgn, &., numblock/itblock, block pass, heredoc keys, CRLF, ISO-8859-1/Shift_JIS keys with \\x and \\u escapes, binary files under parser_whitequark and parser_prism); a non-array AllowedVariables goes to the bridge" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct FetchEnvVar {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // Anything but an array answers `include?` in another way, or raises.
+    let .Some(.Array(list)) = options.get("AllowedVariables") else { return .Err("AllowedVariables must be an array") }
+    let allowed: Vec<Vec<u8>> = []
+    for value in list {
+        if value.as_str() is .Some(name) { allowed.push(std.bytes.of_str(name)) }
+    }
+    let default_to_nil = if options.get("DefaultToNil") is .Some(value) { value.truthy() } else { true }
+    .Ok(.StyleFetchEnvVar(Box.new(Configured { allowed, default_to_nil })))
 }
 
 pub struct Configured {
     allowed: Vec<Vec<u8>>
     default_to_nil: bool
-    /// Parser `@parser.version < 33` (static-regexp rule).
-    legacy_static_regexp: bool
 }
 
-pub fn FetchEnvVar.name(self_: FetchEnvVar) -> str from {} { COP_NAME }
-
-pub fn FetchEnvVar.native_autocorrect(self_: FetchEnvVar) -> bool { true }
-
-pub fn FetchEnvVar.configure(self_: FetchEnvVar, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['AllowedVariables'].include?(value)`: anything but an
-    // array behaves differently (or raises), so leave it to upstream.
-    let allowed = match cop_config.get("AllowedVariables") {
-        .Some(rn.config.value.Value.Array(a)) => ({
-            let o1_: Vec<Vec<u8>> = []
-            for v in a {
-                let .Some(x0_) = (match v.as_str() { .Some(s) => Option<Vec<u8>>.Some(std.bytes.of_str(s)), .None => Option<Vec<u8>>.None }) else { continue }
-                o1_.push(x0_)
-            }
-            o1_
-        })
-        _ => return .Err("AllowedVariables must be an array")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in file.nodes().calls() {
+        if call.name().as_slice() != b"[]" || !is_env(call) { continue }
+        let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        if arguments.len() != 1 || cop.is_allowed(arguments[0], file) || is_allowable_use(id, call, arguments[0], file) { continue }
+        let range = arguments[0].location()
+        let key = file.source.text(range.start(), range.end())
+        let fetch = if cop.default_to_nil { "ENV.fetch(${key}, nil)" } else { "ENV.fetch(${key})" }
+        let (begin, end) = rn.shapes.send_range(call)
+        let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(fetch))
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Use `${fetch}` instead of `ENV[${key}]`.", begin, end).corrected_by([move edit]))
     }
-    .Ok(rn.cops.ConfiguredCop.StyleFetchEnvVar(Box.new(Configured { allowed, default_to_nil: (match cop_config.get("DefaultToNil") { .Some(x2_) => x2_.truthy(), .None => true }), legacy_static_regexp: config.parser_engine() == "parser_whitequark" && config.target_ruby_version() < 3.3 })))
+    move offenses
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
-    let enc = file.source.encoding()
-    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: file.config.parser_engine() == "parser_whitequark", stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, stack: [], offenses: [] }, WalkerCx { cfg: self_, file })
-    let nodes = file.nodes()
-    for (id, call) in nodes.calls() {
-        // Only these get past `check`'s first test.
-        if call.name().as_slice() != b"[]" || call.is_safe_navigation() { continue }
-        // The old walk's stack: every node ruby-prism's visitor entered
-        // (branch or leaf), plus the call, arguments, statements, `else`
-        // and constant-path nodes it reaches through typed fields
-        // (unless the top is the same node), outermost first, with the
-        // call last.
-        let chain: Vec<u32> = ({
-            let o4_: Vec<u32> = []
-            for x3_ in nodes.ancestors(id) { o4_.push(x3_) }
-            o4_
-        })
-        chain.reverse()
-        chain.push(id)
-        w.stack.clear()
-        for a in chain {
-            let node = nodes.node(a)
-            if nodes.entered(a) { w.stack.push(node) } else if match (nodes.kind(a)) {
-                prism.Kind.CallNode | prism.Kind.ArgumentsNode | prism.Kind.StatementsNode | prism.Kind.ElseNode | prism.Kind.ConstantPathNode => true
-                _ => false
-            } && !(match rs.seq.last(w.stack) { .Some(t) => ({ same(t, node) && t.kind() == node.kind() }), .None => false }) { w.stack.push(node) }
+/// Whether the receiver of a `send` is `ENV`.
+priv fn is_env(call: prism.CallNode) -> bool {
+    !call.is_safe_navigation()
+        && call.receiver() is .Some(receiver)
+        && receiver.as_constant_read_node() is .Some(constant)
+        && constant.name().as_slice() == b"ENV"
+}
+
+/// `allowed_var?`
+priv fn Configured.is_allowed(cop: Configured, key: prism.Node, file: rn.cops.FileContext) -> bool needs { prism.C } {
+    if cop.allowed.is_empty() { return false }
+    let .Some(name) = str_value(key, file) else { return false }
+    cop.allowed.any({ allowed => allowed == name })
+}
+
+/// The value of a `str`, if it can equal a UTF-8 string.
+priv fn str_value(key: prism.Node, file: rn.cops.FileContext) -> Option<Vec<u8>> needs { prism.C } {
+    // `__FILE__` is a `str` too.
+    if key.kind() == .SourceFileNode { return .Some(std.bytes.of_str(file.path)) }
+    let string = key.as_string_node()?
+    if rn.cops.util.parser_literal.is_dstr(string) { return .None }
+    let value = rn.cops.util.parser_literal.literal_value(key, string.unescaped(), file.source)
+    // A non-ASCII binary string never equals a UTF-8 one, but parser_whitequark
+    // makes one with a non-ASCII `\u` escape UTF-8 even in a binary file.
+    let is_utf8 = !file.source.encoding().is_binary() || (string.is_forced_utf8_encoding() && file.config.parser_engine() == "parser_whitequark")
+    if is_utf8 || std.bytes.is_ascii(value) { .Some(move value) } else { .None }
+}
+
+/// An `ENV[key]`. RuboCop compares nodes by value, so that of an equal
+/// `ENV[key]` elsewhere counts as this one's.
+priv struct Access {
+    id: u32
+    nodes: rn.cops.nodes.NodeIndex
+    parser: rn.cops.util.parser_eq.ParserEq
+    rules: rn.cops.util.ParserRules
+    /// Its sexp, and those of its children.
+    sexp: Vec<u8>
+    env: Vec<u8>
+    key: Vec<u8>
+}
+
+/// `allowable_use?`
+priv fn is_allowable_use(id: u32, call: prism.CallNode, key: prism.Node, file: rn.cops.FileContext) -> bool needs { std.sys.Env } {
+    let .Some(env) = call.receiver() else { return false }
+    let parser = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let access = Access {
+        id, nodes: file.nodes(), parser, rules: rn.cops.util.ParserRules.from_config(file.config),
+        sexp: call_sexp(parser, call), env: parser.sexp(env), key: parser.sexp(key),
+    }
+    // The parent of a call with a literal block is the `block`.
+    access.is_used_by_condition() || (rn.shapes.literal_block(call).is_none() && access.is_used_by_parent())
+}
+
+/// `used_if_condition_in_body?`
+priv fn Access.is_used_by_condition(access: Access) -> bool needs { std.sys.Env } {
+    for ancestor in access.nodes.ancestors(access.id) {
+        let node = access.nodes.node(ancestor)
+        let condition = if node.as_if_node() is .Some(branch) { branch.predicate() } else if node.as_unless_node() is .Some(branch) { branch.predicate() } else { continue }
+        if rn.cops.util.conditional.is_guard(access.nodes, ancestor) { continue }
+        return if access.plain_send(condition) is .Some(call) { access.is_used_by_send(call) } else { access.is_child_of(condition) }
+    }
+    false
+}
+
+/// The condition as a Parser `send`.
+priv fn Access.plain_send(access: Access, condition: prism.Node) -> Option<prism.CallNode> {
+    let call = condition.as_call_node()?
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() || access.rules.is_match_with_lvasgn(call) { return .None }
+    if access.parser.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(call).is_some() { .None } else { .Some(call) }
+}
+
+/// Whether a condition that is a `send` uses the value: `used_in_condition?`,
+/// or an equal call with its operands, whatever its name.
+priv fn Access.is_used_by_send(access: Access, condition: prism.CallNode) -> bool needs { std.sys.Env } {
+    let operands: Vec<Vec<u8>> = []
+    if condition.receiver() is .Some(receiver) { operands.push(access.parser.sexp(receiver)) }
+    for argument in rn.cops.util.parser_eq.parser_args(condition.arguments(), condition.block()) { operands.push(access.parser.sexp(argument)) }
+    if operands.len() == 2 && operands[0] == access.env && operands[1] == access.key { return true }
+    let name = condition.name().as_slice()
+    // `partial_matched?`: `children == children & condition.children`, and `&`
+    // drops duplicates.
+    if rn.cops.util.assignment.is_setter(name) && access.env != access.key && operands.contains(access.env) && operands.contains(access.key) { return true }
+    (rn.cops.util.expression.is_comparison(name) || name.ends_with(b"?")) && operands.contains(access.sexp)
+}
+
+/// `parent.child_nodes.any?(node)`
+priv fn Access.is_child_of(access: Access, parent: prism.Node) -> bool needs { std.sys.Env } {
+    if rn.cops.util.blocks.block_of(parent) is .Some(block) {
+        if parent.as_call_node() is .Some(call) && call_sexp(access.parser, call) == access.sexp { return true }
+        return block.body() is .Some(body) && access.is_sole_statement(body)
+    }
+    if rn.cops.util.attribute_target.attribute_target(parent) is .Some(target) {
+        return access.equals_target(target) || (target.value is .Some(value) && access.equals(value))
+    }
+    if parent.as_constant_path_write_node() is .Some(write) {
+        return access.equals(write.value()) || (write.target().parent() is .Some(scope) && access.equals(scope))
+    }
+    if parent.as_match_write_node() is .Some(write) { return access.is_child_of(write.call().as_node()) }
+    if parent.as_begin_node() is .Some(body) && (body.rescue_clause().is_some() || body.ensure_clause().is_some()) { return false }
+    // The rescuing expression is a child of the `resbody`.
+    if parent.as_rescue_modifier_node() is .Some(rescue) { return access.equals(rescue.expression()) }
+    let is_sequence = parent.kind() is .ParenthesesNode | .BeginNode
+    rn.cops.util.children(parent).any({ child => match child.kind() {
+        .ArgumentsNode => access.is_child_of(child)
+        .StatementsNode => if is_sequence { access.is_child_of(child) } else { access.is_sole_statement(child) }
+        .ElseNode => rn.cops.util.children(child).any({ body => access.is_sole_statement(body) })
+        .BlockArgumentNode | .WhenNode | .InNode => false
+        _ => access.equals(child)
+    } })
+}
+
+/// Parser has no node round a lone statement.
+priv fn Access.is_sole_statement(access: Access, body: prism.Node) -> bool needs { std.sys.Env } {
+    body.as_statements_node() is .Some(statements) && statements.body().len() == 1 && access.equals(statements.body().at(0))
+}
+
+priv fn Access.equals(access: Access, node: prism.Node) -> bool needs { std.sys.Env } { access.parser.sexp(node) == access.sexp }
+
+/// Whether the `send` that an operator assigns equals the access.
+priv fn Access.equals_target(access: Access, target: rn.cops.util.attribute_target.AttributeTarget) -> bool needs { std.sys.Env } {
+    let block: Option<prism.Node> = if target.block is .Some(block) { .Some(block.as_node()) } else { .None }
+    let arguments = rn.cops.util.parser_eq.parser_args(target.arguments, block)
+    send_sexp(access.parser, target.safe_navigation, target.receiver, target.name, arguments) == access.sexp
+}
+
+/// The `send` or `csend` of a call, without its literal block.
+priv fn call_sexp(parser: rn.cops.util.parser_eq.ParserEq, call: prism.CallNode) -> Vec<u8> needs { std.sys.Env } {
+    let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    send_sexp(parser, call.is_safe_navigation(), call.receiver(), call.name().as_slice(), arguments)
+}
+
+/// A `send` as `ParserEq` writes it.
+priv fn send_sexp(parser: rn.cops.util.parser_eq.ParserEq, safe_navigation: bool, receiver: Option<prism.Node>, name: [u8], arguments: [prism.Node]) -> Vec<u8> needs { std.sys.Env } {
+    let sexp: Vec<u8> = []
+    sexp.push_str(if safe_navigation { "(csend " } else { "(send " })
+    if receiver is .Some(receiver) { sexp.push_bytes(parser.sexp(receiver)) } else { sexp.push_str("nil") }
+    sexp.push_str(" ${name.len()}:")
+    sexp.push_bytes(name)
+    for argument in arguments {
+        sexp.push(' ')
+        sexp.push_bytes(parser.sexp(argument))
+    }
+    sexp.push(')')
+    move sexp
+}
+
+/// `message_chained_with_dot?`, `assigned?`, `or_lhs?` and what `used_as_flag?`
+/// asks of the parent.
+priv fn Access.is_used_by_parent(access: Access) -> bool needs { std.sys.Env } {
+    let nodes = access.nodes
+    let .Some(parent) = nodes.parent(access.id) else { return false }
+    let node = nodes.node(parent)
+    let above = nodes.parent(parent)
+    match node.kind() {
+        .CallNode => node.as_call_node() is .Some(call) && (is_flag_of(call) || is_chained(call.call_operator_loc()) || call.equal_loc().is_some())
+        .ArgumentsNode => above is .Some(owner) && access.is_used_by_argument_of(owner)
+        .OrNode => {
+            // `parent.lhs == node || parent.parent&.or_type?`
+            node.as_or_node() is .Some(or) && (or.left().index() == access.id || access.equals(or.left()))
+                || above is .Some(outer) && nodes.kind(outer) == .OrNode
         }
-        w.check(w_cx, call)
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Configured
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    eq: rn.cops.util.parser_eq.ParserEq
-    /// The Prism ancestors of the node being visited, itself included.
-    stack: Vec<prism.Node>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// What upstream asks about the node's Parser parent.
-pub enum Parent {
-    /// `node.root?`.
-    Root
-    /// A `send`/`csend`.
-    Send { csend: bool, name: Vec<u8>, prefix_bang: bool, receiver: Option<Vec<u8>>, dot: bool, setter: bool }
-    /// An `assignment?` node other than a send, with its first child (its
-    /// "lhs") serialized when that child is a node.
-    Asgn(Option<Vec<u8>>)
-    /// An `or`: its lhs serialized, and whether its own parent is an `or`.
-    Or(Vec<u8>, bool)
-    Other
-}
-
-pub const COMPARISON: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
-
-pub fn comparison(name: [u8]) -> bool { rs.seq.contains(COMPARISON, name) }
-
-pub fn same(a: prism.Node, b: prism.Node) -> bool {
-    let (la, lb) = (a.location(), b.location())
-    la.start().to_u32() == lb.start().to_u32() && la.end().to_u32() == lb.end().to_u32()
-}
-
-pub fn loc_is(loc: Option<prism.Location>, text: [u8]) -> bool {
-    (match loc { .Some(l) => l.as_slice() == text, .None => false })
-}
-
-pub fn Walker.sexp(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Vec<u8> needs { std.sys.Env } { self_.eq.sexp(node) }
-
-/// The serialization of `(send recv name *args)` (or `csend`), as
-/// `ParserEq` writes a call without a literal block.
-pub fn Walker.send_sexp(self_: Walker, self__cx: WalkerCx, csend: bool, receiver: Option<prism.Node>, name: [u8], args: [prism.Node]) -> Vec<u8> needs { std.sys.Env } {
-    let out: Vec<u8> = if csend { b"(csend".to_vec() } else { b"(send".to_vec() }
-    match receiver {
-        .Some(r) => {
-            out.push(' ')
-            rs.bytes.extend(mut out, self_.sexp(self__cx, r))
-        }
-        .None => rs.bytes.extend(mut out, b" nil")
-    }
-    out.push(' ')
-    rs.bytes.extend(mut out, "${name.len()}:")
-    rs.bytes.extend(mut out, name)
-    for a in args {
-        out.push(' ')
-        rs.bytes.extend(mut out, self_.sexp(self__cx, a))
-    }
-    out.push(')')
-    out
-}
-
-/// The Parser send of a call, without its literal block.
-pub fn Walker.call_sexp(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> Vec<u8> needs { std.sys.Env } {
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
-    self_.send_sexp(self__cx, call.is_safe_navigation(), call.receiver(), call.name().as_slice(), args)
-}
-
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { prism.C, std.sys.Env } {
-    if call.name().as_slice() != b"[]" || call.is_safe_navigation() { return }
-    let .Some(recv) = call.receiver() else { return }
-    if !(match recv.as_constant_read_node() { .Some(c) => c.name().as_slice() == b"ENV", .None => false }) { return }
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
-    let s6_ = args[..]
-    if !(s6_.len() == 1) { return }
-    let key = s6_[0]
-    let node_sexp = self_.call_sexp(self__cx, call)
-    let children = [self_.sexp(self__cx, recv), self_.sexp(self__cx, key)]
-    if self_.allowed_var(self__cx, key) || self_.allowable_use(self__cx, call, node_sexp, children) { return }
-    let kl = key.location()
-    let key_src = self__cx.file.source.text(kl.start(), kl.end())
-    let (msg, code) = if self__cx.cfg.default_to_nil {
-        ("Use `ENV.fetch(${key_src}, nil)` instead of `ENV[${key_src}]`.", "ENV.fetch(${key_src}, nil)")
-    } else {
-        ("Use `ENV.fetch(${key_src})` instead of `ENV[${key_src}]`.", "ENV.fetch(${key_src})")
-    }
-    let (begin, end) = rn.shapes.send_range(call)
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move msg, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(code), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-/// `allowed_var?`: a `str` key listed in `AllowedVariables`.
-pub fn Walker.allowed_var(self_: Walker, self__cx: WalkerCx, key: prism.Node) -> bool needs { prism.C, std.sys.Env } {
-    let s = self_.sexp(self__cx, key)
-    if self_.eq.transcoded && (s[..].starts_with(b"(str ") || s[..].starts_with(b"(str?raw")) && key.as_string_node() is .Some(n) && !(rs.bytes.is_ascii(n.content_loc().as_slice()) && rs.bytes.is_ascii(n.unescaped())) {
-        return (match self_.transcoded_value(self__cx, n) { .Some(value) => rs.bytes.among(self__cx.cfg.allowed, value), .None => false })
-    }
-    let .Some(rest) = rs.bytes.strip_prefix(s, b"(str ") else { return false }
-    let colon: u64 = 0
-    while colon < rest.len() && rest[colon] != ':' { colon += 1 }
-    if colon == rest.len() { return false }
-    let .Some(len) = (match rs.bytes.utf8(rest[..colon]) { .Some(n) => rs.res.ok(rs.text.parse_u64(n)), .None => Option<u64>.None }) else { return false }
-    let value = rest[colon + 1..]
-    // A plain `str` is `(str N:value)`: nothing follows the value.
-    if value.len() != len + 1 { return false }
-    let value = value[..len]
-    // A non-ASCII binary (ASCII-8BIT) string never equals a UTF-8 one.
-    // Parser (not Prism's translation) gives a literal with a non-ASCII
-    // `\u` escape (Prism's `forced_utf8`) a UTF-8 value even there.
-    if !rs.bytes.is_ascii(value) && self__cx.file.source.encoding().is_binary() && !(self__cx.file.config.parser_engine() == "parser_whitequark" && (match key.as_string_node() { .Some(n) => n.is_forced_utf8_encoding(), .None => false })) { return false }
-    self__cx.cfg.allowed.any({ a => a == value })
-}
-
-/// A non-ASCII string literal's `value` in a file Parser transcodes to
-/// UTF-8: literal characters are re-encoded, escaped bytes (`"\xE9"`)
-/// are kept as they are. Reparsing the literal's UTF-8 source (CRLF as
-/// LF, as Parser's buffer holds it) gives exactly that.
-pub fn Walker.transcoded_value(self_: Walker, self__cx: WalkerCx, n: prism.StringNode) -> Option<Vec<u8>> needs { prism.C } {
-    let src = self__cx.file.source
-    let content = n.content_loc()
-    let opening = n.opening_loc()
-    let end = (match n.closing_loc() { .Some(l) => l.end().to_u32(), .None => content.end().to_u32() }).to_u64()
-    let text = match opening {
-        .Some(o) if o.as_slice().starts_with(b"<<") => "${src.text(o.start(), o.end())}\n${src.text(content.start(), end)}"
-        .Some(o) => src.text(o.start(), end).clone()
-        .None => src.text(content.start(), end).clone()
-    }
-    let parse = prism.parse_latest(text)
-    let program = (match parse.node().as_program_node() { .Some(t12_) => t12_, .None => return .None })
-    let stmt = (match program.statements().body().first() { .Some(t13_) => t13_, .None => return .None })
-    .Some((match stmt.as_string_node() { .Some(t14_) => t14_, .None => return .None }).unescaped().to_vec())
-}
-
-pub fn Walker.allowable_use(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, node: [u8], children: [Vec<u8>; 2]) -> bool needs { std.sys.Env } {
-    let parent = self_.parent(self__cx, call)
-    self_.used_as_flag(self__cx, parent, node, children) || message_chained_with_dot(parent, node) || assigned(parent, node) || or_lhs(parent, node)
-}
-
-/// The node's Parser parent; the node is the top of the stack.
-pub fn Walker.parent(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> Parent needs { std.sys.Env } {
-    if rn.shapes.literal_block(call).is_some() { return Parent.Other }
-    let n = self_.stack.len()
-    let me = self_.stack[n - 1]
-    let .Some(p) = (match rs.num.checked_sub(n, 2) { .Some(i) => Option.Some(self_.stack[i]), .None => Option<prism.Node>.None }) else { return Parent.Root }
-    let pp = (match rs.num.checked_sub(n, 3) { .Some(i) => Option.Some(self_.stack[i]), .None => Option<prism.Node>.None })
-    if p.as_arguments_node().is_some() {
-        let .Some(pp) = pp else { return Parent.Other }
-        if pp.as_call_node() is .Some(c) {
-            let in_match_write = (match (match rs.num.checked_sub(n, 4) { .Some(i) => self_.stack[i].as_match_write_node(), .None => Option<prism.MatchWriteNode>.None }) { .Some(m) => same(m.call().as_node(), pp), .None => false })
-            if in_match_write { return Parent.Other }
-            return self_.send_parent(self__cx, c)
-        }
-        return (self_.write_lhs_parent(self__cx, pp) ?? Parent.Other)
-    }
-    if p.as_call_node() is .Some(c) {
-        // The node is its receiver.
-        return self_.send_parent(self__cx, c)
-    }
-    if p.as_call_target_node() is .Some(t) {
-        // `recv.m` as a `masgn`/`for`/`rescue` target: a Parser `send`
-        // of `m=` with the target's dot and no `loc.operator`.
-        let op = t.call_operator_loc().as_slice()
-        return Parent.Send { csend: op == b"&.", name: t.name().as_slice().to_vec(), prefix_bang: false, receiver: Option<Vec<u8>>.Some(self_.sexp(self__cx, t.receiver())), dot: op == b"." || op == b"&.", setter: false }
-    }
-    if self_.write_lhs_parent(self__cx, p) is .Some(lhs) {
-        // The node is the receiver of an `Index*Write`/`Call*Write`
-        // lhs, or the value of a write.
-        if (match self_.write_receiver(self__cx, p) { .Some(r) => same(r, me), .None => false }) { return lhs }
-    }
-    if self_.write_value_parent(self__cx, p) is .Some(asgn) { return asgn }
-    if p.as_constant_path_target_node().is_some() {
-        return Parent.Asgn(Option<Vec<u8>>.Some(self_.sexp(self__cx, me)))
-    }
-    if p.as_constant_path_node() is .Some(cp) {
-        let is_target = (match pp { .Some(pp) => ({
-            let t = if pp.as_constant_path_write_node() is .Some(w) { Option.Some(w.target()) } else if pp.as_constant_path_or_write_node() is .Some(w) { Option.Some(w.target()) } else if pp.as_constant_path_and_write_node() is .Some(w) { Option.Some(w.target()) } else {
-                (match pp.as_constant_path_operator_write_node() { .Some(w) => Option.Some(w.target()), .None => Option<prism.ConstantPathNode>.None })
-            }
-            (match t { .Some(t) => same(t.as_node(), cp.as_node()), .None => false })
-        }), .None => false })
-        return if is_target { Parent.Asgn(Option<Vec<u8>>.Some(self_.sexp(self__cx, me))) } else { Parent.Other }
-    }
-    if p.as_or_node() is .Some(o) {
-        let grand_or = (match pp { .Some(pp) => pp.as_or_node().is_some(), .None => false })
-        return Parent.Or(self_.sexp(self__cx, o.left()), grand_or)
-    }
-    let single_top = (match p.as_statements_node() { .Some(s) => s.body().len() == 1, .None => false }) && (match pp { .Some(pp) => pp.as_program_node().is_some(), .None => false })
-    if single_top { return Parent.Root }
-    Parent.Other
-}
-
-pub fn Walker.send_parent(self_: Walker, self__cx: WalkerCx, c: prism.CallNode) -> Parent needs { std.sys.Env } {
-    Parent.Send { csend: c.is_safe_navigation(), name: c.name().as_slice().to_vec(), prefix_bang: c.receiver().is_some() && c.name().as_slice() == b"!" && loc_is(c.message_loc(), b"!"), receiver: (match c.receiver() { .Some(r) => Option<Vec<u8>>.Some(self_.sexp(self__cx, r)), .None => Option<Vec<u8>>.None }), dot: loc_is(c.call_operator_loc(), b".") || loc_is(c.call_operator_loc(), b"&."), setter: c.equal_loc().is_some() }
-}
-
-pub fn Walker.write_receiver(self_: Walker, self__cx: WalkerCx, p: prism.Node) -> Option<prism.Node> {
-    if p.as_index_or_write_node() is .Some(w) { w.receiver() } else if p.as_index_and_write_node() is .Some(w) { w.receiver() } else if p.as_index_operator_write_node() is .Some(w) { w.receiver() } else if p.as_call_or_write_node() is .Some(w) { w.receiver() } else if p.as_call_and_write_node() is .Some(w) { w.receiver() } else if p.as_call_operator_write_node() is .Some(w) { w.receiver() } else { .None }
-}
-
-/// The synthetic Parser `send` that is the lhs of an `Index*Write` or
-/// `Call*Write` node (the parent of its receiver and index arguments).
-pub fn Walker.write_lhs_parent(self_: Walker, self__cx: WalkerCx, p: prism.Node) -> Option<Parent> needs { std.sys.Env } {
-    let (recv, op, name) = if p.as_index_or_write_node() is .Some(w) { (w.receiver(), w.call_operator_loc(), b"[]".to_vec()) } else if p.as_index_and_write_node() is .Some(w) { (w.receiver(), w.call_operator_loc(), b"[]".to_vec()) } else if p.as_index_operator_write_node() is .Some(w) { (w.receiver(), w.call_operator_loc(), b"[]".to_vec()) } else if p.as_call_or_write_node() is .Some(w) {
-        (w.receiver(), w.call_operator_loc(), w.read_name().as_slice().to_vec())
-    } else if p.as_call_and_write_node() is .Some(w) {
-        (w.receiver(), w.call_operator_loc(), w.read_name().as_slice().to_vec())
-    } else {
-        let w = (match p.as_call_operator_write_node() { .Some(t15_) => t15_, .None => return .None })
-        (w.receiver(), w.call_operator_loc(), w.read_name().as_slice().to_vec())
-    }
-    let op = (match op { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })
-    .Some(Parent.Send { csend: op == Option.Some(b"&."), name, prefix_bang: false, receiver: (match recv { .Some(r) => Option<Vec<u8>>.Some(self_.sexp(self__cx, r)), .None => Option<Vec<u8>>.None }), dot: op == Option.Some(b".") || op == Option.Some(b"&."), setter: false })
-}
-
-/// The lhs of a shorthand assignment written as an `Index*Write` or
-/// `Call*Write` node, serialized.
-pub fn Walker.write_lhs_sexp(self_: Walker, self__cx: WalkerCx, p: prism.Node) -> Option<Vec<u8>> needs { std.sys.Env } {
-    if p.as_index_or_write_node() is .Some(w) {
-        ({
-            let w = w
-            let args = rn.cops.util.parser_eq.parser_args(w.arguments(), (match w.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-            let csend = loc_is(w.call_operator_loc(), b"&.")
-            Option<Vec<u8>>.Some(self_.send_sexp(self__cx, csend, w.receiver(), b"[]", args))
-        })
-    } else if p.as_index_and_write_node() is .Some(w) {
-        ({
-            let w = w
-            let args = rn.cops.util.parser_eq.parser_args(w.arguments(), (match w.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-            let csend = loc_is(w.call_operator_loc(), b"&.")
-            Option<Vec<u8>>.Some(self_.send_sexp(self__cx, csend, w.receiver(), b"[]", args))
-        })
-    } else if p.as_index_operator_write_node() is .Some(w) {
-        ({
-            let w = w
-            let args = rn.cops.util.parser_eq.parser_args(w.arguments(), (match w.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-            let csend = loc_is(w.call_operator_loc(), b"&.")
-            Option<Vec<u8>>.Some(self_.send_sexp(self__cx, csend, w.receiver(), b"[]", args))
-        })
-    } else if p.as_call_or_write_node() is .Some(w) {
-        ({
-            let w = w
-            let csend = loc_is(w.call_operator_loc(), b"&.")
-            Option<Vec<u8>>.Some(self_.send_sexp(self__cx, csend, w.receiver(), w.read_name().as_slice(), []))
-        })
-    } else if p.as_call_and_write_node() is .Some(w) {
-        ({
-            let w = w
-            let csend = loc_is(w.call_operator_loc(), b"&.")
-            Option<Vec<u8>>.Some(self_.send_sexp(self__cx, csend, w.receiver(), w.read_name().as_slice(), []))
-        })
-    } else if p.as_call_operator_write_node() is .Some(w) {
-        ({
-            let w = w
-            let csend = loc_is(w.call_operator_loc(), b"&.")
-            Option<Vec<u8>>.Some(self_.send_sexp(self__cx, csend, w.receiver(), w.read_name().as_slice(), []))
-        })
-    } else { .None }
-}
-
-/// The Parser parent of a write's value, when that is an `assignment?`
-/// node (the node is the value: the receiver case is handled before).
-pub fn Walker.write_value_parent(self_: Walker, self__cx: WalkerCx, p: prism.Node) -> Option<Parent> needs { std.sys.Env } {
-    if self_.write_lhs_sexp(self__cx, p) is .Some(lhs) { return .Some(Parent.Asgn(Option<Vec<u8>>.Some(move lhs))) }
-    if p.as_constant_path_write_node() is .Some(w) {
-        // `(casgn scope :Name value)`: the lhs is the scope.
-        return .Some(Parent.Asgn((match w.target().parent() { .Some(s) => Option<Vec<u8>>.Some(self_.sexp(self__cx, s)), .None => Option<Vec<u8>>.None })))
-    }
-    let asgn = p.as_local_variable_write_node().is_some() || p.as_instance_variable_write_node().is_some() || p.as_class_variable_write_node().is_some() || p.as_global_variable_write_node().is_some() || p.as_constant_write_node().is_some() || p.as_multi_write_node().is_some() || p.as_local_variable_or_write_node().is_some() || p.as_local_variable_and_write_node().is_some() || p.as_local_variable_operator_write_node().is_some() || p.as_instance_variable_or_write_node().is_some() || p.as_instance_variable_and_write_node().is_some() || p.as_instance_variable_operator_write_node().is_some() || p.as_class_variable_or_write_node().is_some() || p.as_class_variable_and_write_node().is_some() || p.as_class_variable_operator_write_node().is_some() || p.as_global_variable_or_write_node().is_some() || p.as_global_variable_and_write_node().is_some() || p.as_global_variable_operator_write_node().is_some() || p.as_constant_or_write_node().is_some() || p.as_constant_and_write_node().is_some() || p.as_constant_operator_write_node().is_some() || p.as_constant_path_or_write_node().is_some() || p.as_constant_path_and_write_node().is_some() || p.as_constant_path_operator_write_node().is_some()
-    // Their lhs is a symbol or an assignment node, never the `send`.
-    (if asgn { Option.Some(Parent.Asgn(Option<Vec<u8>>.None)) } else { Option<Parent>.None })
-}
-
-/// `used_as_flag?`.
-pub fn Walker.used_as_flag(self_: Walker, self__cx: WalkerCx, parent: Parent, node: [u8], children: [Vec<u8>; 2]) -> bool needs { std.sys.Env } {
-    if match parent {
-        Parent.Root => true
-        _ => false
-    } { return false }
-    if self_.used_if_condition_in_body(self__cx, node, children) { return true }
-    match parent {
-        Parent.Send { csend: false, name, prefix_bang, .. } => prefix_bang || comparison(name)
-        _ => false
-    }
-}
-
-/// `used_if_condition_in_body?`.
-pub fn Walker.used_if_condition_in_body(self_: Walker, self__cx: WalkerCx, node: [u8], children: [Vec<u8>; 2]) -> bool needs { std.sys.Env } {
-    let n = self_.stack.len()
-    let condition = Option<prism.Node>.None
-    for i16_ in 0..(n - 1 - (0)) {
-        let i = n - 1 - 1 - i16_
-        let a = self_.stack[i]
-        let pred = if a.as_if_node() is .Some(f) { f.predicate() } else if a.as_unless_node() is .Some(u) { u.predicate() } else { continue }
-        let guard = i > 0 && (match self_.stack[i - 1].as_in_node() { .Some(inn) => same(inn.pattern(), a), .None => false })
-        if guard { continue }
-        condition = Option.Some(pred)
-        break
-    }
-    let .Some(condition) = condition else { return false }
-    let send = (match (match (match condition.as_call_node() { .Some(x19_) if (match x19_ { c => !c.is_safe_navigation() && rn.shapes.literal_block(c).is_none() }) => Option.Some(x19_), _ => Option<prism.CallNode>.None }) { .Some(x18_) if (match x18_ { c => !(self_.eq.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(c).is_some()) }) => Option.Some(x18_), _ => Option<prism.CallNode>.None }) { .Some(x17_) if (match x17_ { c => ({
-        !(c.name().as_slice() == b"=~" && c.call_operator_loc().is_none() && (match c.receiver() { .Some(r) => ({
-            rn.shapes.static_regexp(r, self__cx.cfg.legacy_static_regexp)
-        }), .None => false }))
-    }) }) => Option.Some(x17_), _ => Option<prism.CallNode>.None })
-    if send is .Some(c) {
-        let kids: Vec<Vec<u8>> = []
-        if c.receiver() is .Some(r) { kids.push(self_.sexp(self__cx, r)) }
-        for a in rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()) { kids.push(self_.sexp(self__cx, a)) }
-        if kids[..] == children[..] { return true }
-        let name = c.name().as_slice()
-        // `used_in_condition?`.
-        if !comparison(name) && name.ends_with(b"=") {
-            // `partial_matched?`: `node.child_nodes == node.child_nodes &
-            // condition.child_nodes` (`&` drops duplicates).
-            if children[0] != children[1] && rs.bytes.among(kids, children[0]) && rs.bytes.among(kids, children[1]) { return true }
-        }
-        if !comparison(name) && !name.ends_with(b"?") { return false }
-        return kids.any({ k => k[..] == node[..] })
-    }
-    self_.child_sexps(self__cx, condition).any({ k => k[..] == node[..] })
-}
-
-/// The Parser `child_nodes` of `node`, serialized, for the node kinds
-/// whose children can be a `send` (others yield none).
-pub fn Walker.child_sexps(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Vec<Vec<u8>> needs { std.sys.Env } {
-    let v: Vec<prism.Node> = []
-    let extra: Vec<Vec<u8>> = []
-    if node.as_call_node() is .Some(c) {
-        match rn.shapes.literal_block(c) {
-            .Some(b) => {
-                // `(block send args body)`.
-                extra.push(self_.call_sexp(self__cx, c))
-                let body = (match b.body() { .Some(x30_) if (match x30_ { b => b.as_statements_node().is_some() }) => Option.Some(x30_), _ => Option<prism.Node>.None })
-                child_sexps_single(body, mut v)
-            }
-            .None => {
-                rs.seq.extend_opt(mut v, c.receiver())
-                rs.seq.extend(mut v, rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()))
-            }
-        }
-    } else if node.as_lambda_node() is .Some(l) {
-        let body = (match l.body() { .Some(x31_) if (match x31_ { b => b.as_statements_node().is_some() }) => Option.Some(x31_), _ => Option<prism.Node>.None })
-        child_sexps_single(body, mut v)
-    } else if node.as_and_node() is .Some(a) {
-        v.push(a.left())
-        v.push(a.right())
-    } else if node.as_or_node() is .Some(o) {
-        v.push(o.left())
-        v.push(o.right())
-    } else if node.as_parentheses_node() is .Some(p) {
-        if p.body() is .Some(b) {
-            match b.as_statements_node() {
-                .Some(s) => rs.seq.extend(mut v, s.body().iter())
-                .None => v.push(b)
-            }
-        }
-    } else if node.as_begin_node() is .Some(b) {
-        // `(kwbegin stmt...)`; with `rescue`/`ensure` its child is the
-        // `rescue`/`ensure` node instead, never a send.
-        let plain = b.rescue_clause().is_none() && b.ensure_clause().is_none()
-        if (match b.statements() { .Some(x32_) if (match x32_ { _ => plain }) => Option.Some(x32_), _ => Option<prism.StatementsNode>.None }) is .Some(s) { rs.seq.extend(mut v, s.body().iter()) }
-    } else if node.as_constant_path_write_node() is .Some(w) {
-        rs.seq.extend_opt(mut v, w.target().parent())
-        v.push(w.value())
-    } else if self_.write_lhs_sexp(self__cx, node) is .Some(lhs) {
-        extra.push(move lhs)
-        if node.as_index_or_write_node() is .Some(w) { v.push(w.value()) } else if node.as_index_and_write_node() is .Some(w) { v.push(w.value()) } else if node.as_index_operator_write_node() is .Some(w) { v.push(w.value()) } else if node.as_call_or_write_node() is .Some(w) { v.push(w.value()) } else if node.as_call_and_write_node() is .Some(w) { v.push(w.value()) } else if node.as_call_operator_write_node() is .Some(w) { v.push(w.value()) }
-    } else if write_value(node) is .Some(value) { v.push(value) } else if node.as_super_node() is .Some(s) {
-        rs.seq.extend(mut v, rn.cops.util.parser_eq.parser_args(s.arguments(), s.block()))
-    } else if node.as_yield_node() is .Some(y) {
-        if y.arguments() is .Some(a) {
-            for x in a.arguments().iter() { v.push(x) }
-        }
-    } else if node.as_defined_node() is .Some(d) { v.push(d.value()) } else if node.as_match_predicate_node() is .Some(m) { v.push(m.value()) } else if node.as_match_required_node() is .Some(m) { v.push(m.value()) } else if node.as_match_write_node() is .Some(m) {
-        if m.call().arguments() is .Some(a) {
-            for x in a.arguments().iter() { v.push(x) }
-        }
-    } else if node.as_flip_flop_node() is .Some(f) {
-        rs.seq.extend_opt(mut v, f.left())
-        rs.seq.extend_opt(mut v, f.right())
-    } else if node.as_range_node() is .Some(r) {
-        rs.seq.extend_opt(mut v, r.left())
-        rs.seq.extend_opt(mut v, r.right())
-    } else if node.as_if_node() is .Some(f) {
-        v.push(f.predicate())
-        child_sexps_single((match f.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-        if f.subsequent() is .Some(e) {
-            match e.as_else_node() {
-                .Some(e) => child_sexps_single((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-                .None => v.push(e)
-            }
-        }
-    } else if node.as_unless_node() is .Some(u) {
-        v.push(u.predicate())
-        child_sexps_single((match u.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-        if u.else_clause() is .Some(e) {
-            child_sexps_single((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-        }
-    } else if node.as_array_node() is .Some(a) { rs.seq.extend(mut v, a.elements().iter()) } else if node.as_rescue_modifier_node() is .Some(r) { v.push(r.expression()) } else if node.as_case_node() is .Some(c) {
-        // `(case subject when... else_body)`: the `when`s are never a send.
-        rs.seq.extend_opt(mut v, c.predicate())
-        if c.else_clause() is .Some(e) {
-            child_sexps_single((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-        }
-    } else if node.as_case_match_node() is .Some(c) {
-        rs.seq.extend_opt(mut v, c.predicate())
-        if c.else_clause() is .Some(e) {
-            child_sexps_single((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-        }
-    } else if node.as_while_node() is .Some(w) {
-        v.push(w.predicate())
-        child_sexps_single((match w.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-    } else if node.as_until_node() is .Some(u) {
-        v.push(u.predicate())
-        child_sexps_single((match u.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), mut v)
-    }
-    for n in v { extra.push(self_.sexp(self__cx, n)) }
-    extra
-}
-
-/// The value of a variable/constant/multiple assignment (whose other Parser
-/// children are never a `send`).
-pub fn write_value(p: prism.Node) -> Option<prism.Node> {
-    if p.as_local_variable_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_instance_variable_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_class_variable_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_global_variable_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_multi_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_local_variable_or_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_local_variable_and_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_local_variable_operator_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_instance_variable_or_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_instance_variable_and_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_instance_variable_operator_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_class_variable_or_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_class_variable_and_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_class_variable_operator_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_global_variable_or_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_global_variable_and_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_global_variable_operator_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_or_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_and_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_operator_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_path_or_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_path_and_write_node() is .Some(w) { return .Some(w.value()) }
-    if p.as_constant_path_operator_write_node() is .Some(w) { return .Some(w.value()) }
-    .None
-}
-
-/// `message_chained_with_dot?`.
-pub fn message_chained_with_dot(parent: Parent, node: [u8]) -> bool {
-    match parent {
-        Parent.Send { receiver, dot, .. } => {
-            (match receiver { .Some(r) => r == node, .None => false }) && dot
-        }
-        _ => false
-    }
-}
-
-/// `assigned?`: the parent is `assignment?` and its first child `==` node.
-pub fn assigned(parent: Parent, node: [u8]) -> bool {
-    match parent {
-        Parent.Send { receiver, setter, .. } => setter && (match receiver { .Some(r) => r == node, .None => false })
-        Parent.Asgn(lhs) => (match lhs { .Some(l) => l == node, .None => false })
-        _ => false
-    }
-}
-
-/// `or_lhs?`.
-pub fn or_lhs(parent: Parent, node: [u8]) -> bool {
-    match parent {
-        Parent.Or(lhs, grand_or) => lhs[..] == node[..] || grand_or
-        _ => false
-    }
-}
-
-pub fn child_sexps_single(s: Option<prism.Node>, mut v: Vec<prism.Node>) {
-    if s is .Some(s) {
-        match s.as_statements_node() {
-            .Some(st) if st.body().len() == 1 => rs.seq.extend(mut v, st.body().iter())
-            .Some(_) => {}
-            .None => v.push(s)
+        .CallTargetNode => node.as_call_target_node() is .Some(target) && is_chained(.Some(target.call_operator_loc()))
+        // The scope of an assigned constant is the first child of the `casgn`.
+        .ConstantPathTargetNode => true
+        .ConstantPathNode => above is .Some(write) && parent == write + 1 && is_constant_path_write(nodes.kind(write))
+        .ConstantPathWriteNode => node.as_constant_path_write_node() is .Some(write) && write.target().parent() is .Some(scope) && access.equals(scope)
+        _ => {
+            let .Some(target) = rn.cops.util.attribute_target.attribute_target(node) else { return false }
+            let is_receiver = target.receiver is .Some(receiver) && receiver.index() == access.id
+            // Of these, only `a.b += 1` has a dot.
+            if is_receiver { rn.cops.util.attribute_write.any(node) is .Some(write) && is_chained(write.operator) } else { access.equals_target(target) }
         }
     }
+}
+
+/// The same for an argument. An equal receiver, as in
+/// `ENV['a'].foo(ENV['a'])`, will do.
+priv fn Access.is_used_by_argument_of(access: Access, owner: u32) -> bool needs { std.sys.Env } {
+    let .Some(call) = access.nodes.node(owner).as_call_node() else { return false }
+    // The `=~` of a `match_with_lvasgn`.
+    if access.nodes.parent(owner) is .Some(above) && access.nodes.kind(above) == .MatchWriteNode { return false }
+    if is_flag_of(call) { return true }
+    (is_chained(call.call_operator_loc()) || call.equal_loc().is_some()) && call.receiver() is .Some(receiver) && access.equals(receiver)
+}
+
+/// `send_type? && (prefix_bang? || comparison_method?)`
+priv fn is_flag_of(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() { return false }
+    let name = call.name().as_slice()
+    rn.cops.util.expression.is_comparison(name) || (name == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"!")
+}
+
+/// `dot? || safe_navigation?`
+priv fn is_chained(operator: Option<prism.Location>) -> bool { operator is .Some(operator) && operator.as_slice() != b"::" }
+
+priv fn is_constant_path_write(kind: prism.Kind) -> bool {
+    kind is .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode
 }
