@@ -45,15 +45,10 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
         ruby: config.target_ruby_version(),
         itblock: config.it_block(),
         frozen_by_default,
-        safe: not_false(options, "Safe") && not_false(options, "SafeAutoCorrect"),
+        safe: rn.cops.util.safe_autocorrect.of(options),
         recursive,
         whitequark: config.parser_engine() == "parser_whitequark",
     })))
-}
-
-priv fn not_false(options: rn.config.config.CopConfig, key: str) -> bool {
-    let .Some(value) = options.get(key) else { return true }
-    value.as_bool() != Option.Some(false)
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
@@ -80,20 +75,10 @@ priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cop:
     let state = State { frozen_enabled: .None, shareable: .None, seen: Set.new(), offenses: [], errors: [] }
     for id in nodes.ids_of_any([prism.Kind.ConstantWriteNode, prism.Kind.ConstantPathWriteNode, prism.Kind.ConstantOrWriteNode, prism.Kind.ConstantPathOrWriteNode]) {
         let node = nodes.node(id)
-        if assigned_value(node) is .Some(value) { checker.on_assignment(mut state, node.location().start(), value) }
+        if rn.cops.util.assignment.assigned_value(node) is .Some(value) { checker.on_assignment(mut state, node.location().start(), value) }
     }
     let State { offenses, errors, .. } = move state
     (move offenses, move errors)
-}
-
-priv fn assigned_value(node: prism.Node) -> Option<prism.Node> {
-    match node.kind() {
-        .ConstantWriteNode => .Some(node.as_constant_write_node()?.value())
-        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.value())
-        .ConstantOrWriteNode => .Some(node.as_constant_or_write_node()?.value())
-        .ConstantPathOrWriteNode => .Some(node.as_constant_path_or_write_node()?.value())
-        _ => .None
-    }
 }
 
 /// What the cop reads but never changes.
@@ -230,36 +215,7 @@ priv fn env_index(node: prism.Node) -> bool {
 /// Prism records the same `=` as the call's `equal_loc`. Explicit forms like
 /// `a.[]=(0, x)` or `a.send(:b=, x)` have no operator and are not assignments.
 priv fn is_assignment(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(call) { return call.equal_loc().is_some() }
-    match node.kind() {
-        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode
-        | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode | .ShareableConstantNode
-        | .LocalVariableOperatorWriteNode | .InstanceVariableOperatorWriteNode | .ClassVariableOperatorWriteNode
-        | .GlobalVariableOperatorWriteNode | .ConstantOperatorWriteNode | .ConstantPathOperatorWriteNode
-        | .CallOperatorWriteNode | .IndexOperatorWriteNode | .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode
-        | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode
-        | .CallOrWriteNode | .IndexOrWriteNode | .LocalVariableAndWriteNode | .InstanceVariableAndWriteNode
-        | .ClassVariableAndWriteNode | .GlobalVariableAndWriteNode | .ConstantAndWriteNode | .ConstantPathAndWriteNode
-        | .CallAndWriteNode | .IndexAndWriteNode => true
-        _ => false
-    }
-}
-
-/// Whether an interpolated string's parts have a `begin`, `ivar`, `cvar` or
-/// `gvar` descendant in Parser's AST (`#$1` and `#$&` do not count).
-priv fn has_interpolation(parts: prism.NodeList) -> bool {
-    for i in 0..parts.len() {
-        let part = parts.at(i)
-        if part.kind() == .EmbeddedStatementsNode { return true }
-        if part.as_embedded_variable_node() is .Some(embedded) {
-            match embedded.variable().kind() {
-                .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => return true
-                _ => {}
-            }
-        }
-        if part.as_interpolated_string_node() is .Some(string) && has_interpolation(string.parts()) { return true }
-    }
-    false
+    node.kind() == .ShareableConstantNode || rn.cops.util.expression.is_assignment(node)
 }
 
 /// The Parser node for `node` and its range: under parser_whitequark a
@@ -461,7 +417,7 @@ priv fn Checker.frozen_string_literal(checker: Checker, mut state: State, node: 
     let literal = match ptype(node) {
         .Str => true
         // From 3.0 an interpolated string is not frozen.
-        .Dstr => checker.cop.ruby < 3.0 || (node.as_interpolated_string_node() is .Some(string) && !has_interpolation(string.parts()))
+        .Dstr => checker.cop.ruby < 3.0 || (node.as_interpolated_string_node() is .Some(string) && !rn.cops.util.interpolation.is_in(string.parts(), false))
         _ => false
     }
     literal && checker.frozen_string_literals_enabled(mut state)
@@ -481,7 +437,7 @@ priv fn Checker.find_frozen_string_literals_enabled(checker: Checker) -> bool ne
     }
     for i in 0..first ?? checker.source.line_count() {
         if !checker.may_hold_magic_comment(i) { continue }
-        if frozen_string_literal_setting(checker.line(i)) is .Some(setting) { return rs.text.to_lowercase(setting) == "true" }
+        if rn.cops.util.magic_comment.MagicComment.parse(checker.line(i)).frozen_string_literal() is .Some(setting) { return setting.lower() == "true" }
     }
     checker.cop.frozen_by_default
 }
@@ -501,13 +457,12 @@ priv fn Checker.may_hold_magic_comment(checker: Checker, line0: u64) -> bool {
 }
 
 /// `processed_source.lines[line0]` as the magic comment regexps see it:
-/// UTF-8 (upstream's buffer is re-encoded), except that in a binary
-/// source a non-ASCII byte matches nothing (`/i` folds only ASCII there,
-/// and `[[:alnum:]]` is ASCII), so it becomes U+FFFD.
+/// UTF-8 (upstream's buffer is re-encoded), except that in a binary source a
+/// non-ASCII byte matches nothing.
 priv fn Checker.line(checker: Checker, line0: u64) -> str {
     let s = ""
     if checker.source.encoding().is_binary() {
-        for b in checker.source.line_bytes(line0) { s.push_scalar(if b < 0x80 { b.to_u32() } else { '\u{fffd}' }) }
+        s.push(rn.cops.util.magic_comment.binary_text(checker.source.line_bytes(line0)))
     } else {
         s.push(checker.source.line_text(line0))
     }
@@ -529,7 +484,7 @@ priv fn Checker.shareable_states(checker: Checker) -> Vec<Option<bool>> needs { 
     let state: Option<bool> = .None
     let states: Vec<Option<bool>> = []
     for i in 0..checker.source.line_count() {
-        if checker.may_hold_magic_comment(i) && shareable_constant_value_setting(checker.line(i)) is .Some(v)
+        if checker.may_hold_magic_comment(i) && rn.cops.util.magic_comment.MagicComment.parse(checker.line(i)).shareable_constant_value() is .Some(v)
             && (v == "none" || v == "literal" || v == "experimental_everything" || v == "experimental_copy") {
             state = .Some(v != "none")
         }
@@ -642,7 +597,7 @@ priv fn Checker.key_value(checker: Checker, key: prism.Node) -> Result<Vec<u8>, 
                 let value = x.unescaped()
                 if value.is_empty() { return .Ok([]) }
                 let out = std.bytes.of_str("(str ")
-                out.push_bytes(inspect_utf8(value, rn.cops.style_string_literals.utf8_external()))
+                out.push_bytes(rn.cops.util.ruby_inspect.quoted(value, .Utf8, rn.cops.style_string_literals.utf8_external()))
                 out.push(')')
                 return .Ok(move out)
             }
@@ -799,139 +754,4 @@ priv fn parser_class(node: prism.Node) -> str {
         .BeginNode => "KeywordBeginNode"
         _ => "Node"
     }
-}
-
-/// `MagicComment.parse(line)`'s flavour.
-enum Magic {
-    /// The text between `-*-` markers.
-    Emacs(view str)
-    Vim
-    Simple
-}
-
-priv fn magic(line: str) -> Magic {
-    if emacs_token(line) is .Some(token) { return .Emacs(token) }
-    if vim_comment(line) { .Vim } else { .Simple }
-}
-
-/// `/-\*-(?<token>.+)-\*-/`: from the first `-*-` that has a later one at
-/// least one character on, to the last such one.
-fn emacs_token(line: str) -> Option<view str> {
-    let bytes = std.bytes.of_str(line)
-    // Overlapping occurrences count (`-*-*-` has marks at 0 and 2).
-    let first: Option<u64> = .None
-    let last: u64 = 0
-    for i in 0..bytes.len() {
-        if !bytes[i..].starts_with(b"-*-") { continue }
-        if first.is_none() { first = .Some(i) }
-        last = i
-    }
-    let start = first? + 3
-    if last > start { .Some(line[start..last]) } else { .None }
-}
-
-/// `/#\s*vim:\s*(?<token>.+)/`.
-priv fn vim_comment(line: str) -> bool {
-    let bytes = std.bytes.of_str(line)
-    for i in 0..bytes.len() {
-        if bytes[i] != '#' { continue }
-        let j = i + 1
-        while j < bytes.len() && is_space(bytes[j]) { j += 1 }
-        if bytes[j..].starts_with(b"vim:") && bytes.len() > j + 4 { return true }
-    }
-    false
-}
-
-/// Ruby's `\s`.
-priv fn is_space(c: u8) -> bool {
-    match c {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
-    }
-}
-
-/// `MagicComment.TOKEN`, as group 1.
-priv const TOKEN: str = "([[:alnum:]\\-_]+)"
-
-/// A magic comment keyword (`frozen_string_literal`, `shareable_constant_value`).
-@derive(Copy)
-enum Keyword {
-    Frozen
-    Shareable
-}
-
-/// `MagicComment.KEYWORDS`.
-priv fn Keyword.pattern(keyword: Keyword) -> str {
-    match keyword {
-        .Frozen => "frozen[_-]string[_-]literal"
-        .Shareable => "shareable[_-]constant[_-]value"
-    }
-}
-
-/// `SimpleComment#extract`: the token of the line's `keyword` comment. The
-/// patterns are compiled with Onigmo's semantics (`/i` folds the long s, the
-/// st ligatures and the Kelvin sign as Ruby does).
-priv fn simple_extract(line: str, keyword: Keyword) -> Option<str> needs { rx.Cache } {
-    // `/\A\s*#\s*#{keyword}:\s*#{TOKEN}\s*\z/io`.
-    let regex = rx.ruby("\\A\\s*#\\s*${keyword.pattern()}:\\s*${TOKEN}\\s*\\z", 1)
-    let captures = regex.captures(line)?
-    let (a, b) = captures.pos(1)?
-    .Some(line[a..b].clone())
-}
-
-/// `EditorComment#match`: the first `;`-separated token that matches
-/// `/\A#{keyword}\s*:\s*#{TOKEN}\z/` (no `/i`), its value downcased.
-priv fn emacs_match(tokens: str, keyword: Keyword) -> Option<str> needs { rx.Cache } {
-    let regex = rx.ruby("\\A${keyword.pattern()}\\s*:\\s*${TOKEN}\\z", 0)
-    for token in rs.text.split(tokens, ";") {
-        let trimmed = rs.text.trim_matches_by(token, { c => c == '\0' || (c < 128 && is_space(c.to_u8())) })
-        if regex.captures(trimmed) is .Some(captures) && captures.pos(1) is .Some((a, b)) { return .Some(rs.text.to_lowercase(trimmed[a..b])) }
-    }
-    .None
-}
-
-priv fn setting(line: str, keyword: Keyword) -> Option<str> needs { rx.Cache } {
-    match magic(line) {
-        .Emacs(tokens) => emacs_match(tokens, keyword)
-        .Vim => .None
-        .Simple => simple_extract(line, keyword)
-    }
-}
-
-/// `MagicComment.parse(line)`'s raw `frozen_string_literal` setting, when
-/// specified.
-priv fn frozen_string_literal_setting(line: str) -> Option<str> needs { rx.Cache } { setting(line, .Frozen) }
-
-/// `MagicComment.parse(line).shareable_constant_value`.
-priv fn shareable_constant_value_setting(line: str) -> Option<str> needs { rx.Cache } { setting(line, .Shareable) }
-
-/// `String#inspect` of a string of any bytes: invalid ones become `\xNN`.
-priv fn inspect_utf8(value: [u8], utf8_external: bool) -> Vec<u8> {
-    let out: Vec<u8> = ['"']
-    for chunk in rs.bytes.utf8_chunks(value) {
-        let chars = rs.text.chars(chunk.valid)
-        for i in 0..chars.len() {
-            let c = chars[i]
-            match c {
-                '"' => out.push_str("\\\"")
-                '\\' => out.push_str("\\\\")
-                '#' if i + 1 < chars.len() && (chars[i + 1] == '$' || chars[i + 1] == '@' || chars[i + 1] == '{') => out.push_str("\\#")
-                '\n' => out.push_str("\\n")
-                '\r' => out.push_str("\\r")
-                '\t' => out.push_str("\\t")
-                0x0c => out.push_str("\\f")
-                0x0b => out.push_str("\\v")
-                0x08 => out.push_str("\\b")
-                0x07 => out.push_str("\\a")
-                0x1b => out.push_str("\\e")
-                _ if c >= 0x20 && c <= 0x7e => out.push(c.to_u8())
-                _ if utf8_external && c > 0x85 && rn.unicode.is_print(c) => out.push_str(std.text.from_scalar(c))
-                _ if c < 0x10000 => out.push_str("\\u${rs.fmt(c.to_u64(), "04X")}")
-                _ => out.push_str("\\u{${rs.fmt(c.to_u64(), "X")}}")
-            }
-        }
-        for b in chunk.invalid { out.push_str("\\x${rs.fmt(b.to_u64(), "02X")}") }
-    }
-    out.push('"')
-    move out
 }

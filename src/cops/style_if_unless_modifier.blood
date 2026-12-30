@@ -337,74 +337,11 @@ priv fn has_literal_block(node: prism.Node) -> bool {
     }
 }
 
-priv fn is_assignment(kind: prism.Kind) -> bool {
-    match kind {
-        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode
-        | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode | .LocalVariableOperatorWriteNode
-        | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode | .InstanceVariableOperatorWriteNode
-        | .InstanceVariableOrWriteNode | .InstanceVariableAndWriteNode | .ClassVariableOperatorWriteNode
-        | .ClassVariableOrWriteNode | .ClassVariableAndWriteNode | .GlobalVariableOperatorWriteNode
-        | .GlobalVariableOrWriteNode | .GlobalVariableAndWriteNode | .ConstantOperatorWriteNode | .ConstantOrWriteNode
-        | .ConstantAndWriteNode | .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode
-        | .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode
-        | .IndexAndWriteNode => true
-        _ => false
-    }
-}
-
-/// The Parser `send` target of an `op_asgn`/`or_asgn`/`and_asgn` on a call or
-/// index (`a.b += 1`, `a[i] ||= 1`).
-@derive(Copy)
-struct Target {
-    receiver: Option<prism.Node>
-    /// Index arguments and a block argument.
-    arguments: Option<prism.ArgumentsNode>
-    block: Option<prism.BlockArgumentNode>
-    /// The end of the target (`a.b`, `a[i]`).
-    end: u64
-    /// The assigned value (the `op_asgn`'s own child).
-    value: prism.Node
-}
-
-/// Where the target of an attribute `op_asgn` (`a.b`) ends.
-priv fn attribute_end(receiver: Option<prism.Node>, message: Option<prism.Location>, operator: Option<prism.Location>, value: prism.Node) -> u64 {
-    if message is .Some(loc) { return loc.end() }
-    if operator is .Some(loc) { return loc.end() }
-    if receiver is .Some(node) { return node.location().end() }
-    value.location().end()
-}
-
-priv fn op_asgn_target(node: prism.Node) -> Option<Target> {
-    match node.kind() {
-        .CallOperatorWriteNode => {
-            let n = node.as_call_operator_write_node()?
-            let end = attribute_end(n.receiver(), n.message_loc(), n.call_operator_loc(), n.value())
-            .Some(Target { receiver: n.receiver(), arguments: .None, block: .None, end, value: n.value() })
-        }
-        .CallOrWriteNode => {
-            let n = node.as_call_or_write_node()?
-            let end = attribute_end(n.receiver(), n.message_loc(), n.call_operator_loc(), n.value())
-            .Some(Target { receiver: n.receiver(), arguments: .None, block: .None, end, value: n.value() })
-        }
-        .CallAndWriteNode => {
-            let n = node.as_call_and_write_node()?
-            let end = attribute_end(n.receiver(), n.message_loc(), n.call_operator_loc(), n.value())
-            .Some(Target { receiver: n.receiver(), arguments: .None, block: .None, end, value: n.value() })
-        }
-        .IndexOperatorWriteNode => {
-            let n = node.as_index_operator_write_node()?
-            .Some(Target { receiver: n.receiver(), arguments: n.arguments(), block: n.block(), end: n.closing_loc().end(), value: n.value() })
-        }
-        .IndexOrWriteNode => {
-            let n = node.as_index_or_write_node()?
-            .Some(Target { receiver: n.receiver(), arguments: n.arguments(), block: n.block(), end: n.closing_loc().end(), value: n.value() })
-        }
-        .IndexAndWriteNode => {
-            let n = node.as_index_and_write_node()?
-            .Some(Target { receiver: n.receiver(), arguments: n.arguments(), block: n.block(), end: n.closing_loc().end(), value: n.value() })
-        }
-        _ => .None
-    }
+/// The `send` that is the target of an `op_asgn`/`or_asgn`/`and_asgn` on an
+/// attribute or element (`a.b += 1`, `a[i] ||= 1`).
+priv fn op_asgn_target(node: prism.Node) -> Option<rn.cops.util.attribute_target.AttributeTarget> {
+    let target = rn.cops.util.attribute_target.attribute_target(node)?
+    if target.value.is_none() { .None } else { .Some(target) }
 }
 
 /// How a Prism node on the path stands for a Parser node.
@@ -615,9 +552,8 @@ priv fn Checker.indentation_difference(checker: Checker, line: str) -> i64 {
 /// Whether a call is Parser's `match_with_lvasgn` rather than a `send`: infix
 /// `=~` on a static regexp literal (`match_op`), named captures or not.
 priv fn Checker.match_op(checker: Checker, call: prism.CallNode) -> bool {
-    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return false }
-    let .Some(receiver) = call.receiver() else { return false }
-    rn.shapes.static_regexp(receiver, checker.cop.legacy_static_regexp)
+    let rules = rn.cops.util.ParserRules { it_block: checker.cop.it_blocks, prism: !checker.cop.whitequark, legacy_static_regexp: checker.cop.legacy_static_regexp }
+    rules.is_match_with_lvasgn(call)
 }
 
 /// Parser node `==` (structural).
@@ -674,7 +610,7 @@ priv fn parent_of(path: [prism.Node], r: Ref) -> Option<Ref> {
             _ => {
                 if has_literal_block(p) { return .Some(Ref { i: j, sub: .Send }) }
                 if op_asgn_target(p) is .Some(target) {
-                    let value = range(target.value) == below
+                    let value = target.value is .Some(v) && range(v) == below
                     return .Some(Ref { i: j, sub: if value { Sub.Plain } else { Sub.Target } })
                 }
                 if p.as_rescue_node() is .Some(rescue) && (rescue.exceptions().any { e => range(e) == below }) {
@@ -721,7 +657,7 @@ priv fn Checker.type_of(checker: Checker, path: [prism.Node], r: Ref) -> Type {
         .YieldNode => Type.Yield
         .SuperNode => Type.Super
         .WhileNode | .UntilNode => Type.While
-        kind => if is_assignment(kind) { Type.Assign } else { Type.Other }
+        kind => if rn.cops.util.assignment.is_assignment(kind) { Type.Assign } else { Type.Other }
     }
 }
 
@@ -1332,18 +1268,10 @@ priv fn Checker.acceptable_line_length(checker: Checker, line: str, line0: u64) 
         let before = std.text.from_utf8_lossy(rn.directives.directive.before_comment(line))
         let bytes = std.bytes.of_str(before)
         let end = bytes.len()
-        while end > 0 && (is_space(bytes[end - 1]) || bytes[end - 1] == 0) { end -= 1 }
+        while end > 0 && (rn.cops.util.is_space(bytes[end - 1]) || bytes[end - 1] == 0) { end -= 1 }
         return char_count(before[..end]).to_i64() <= max
     }
     checker.allowed_by_uri(line, max)
-}
-
-/// Ruby's `\s`.
-priv fn is_space(c: u8) -> bool {
-    match c {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
-    }
 }
 
 priv fn Checker.directive_on_line(checker: Checker, line0: u64) -> bool {
@@ -1384,7 +1312,7 @@ priv fn Checker.extend_end_position(checker: Checker, line: str, from: u64) -> O
     if end <= chars {
         let i = char_offset(line, end)
         let limit = char_offset(line, std.num.max(stop, end))
-        while i < limit && !is_space(bytes[i]) {
+        while i < limit && !rn.cops.util.is_space(bytes[i]) {
             if bytes[i] & 0xc0 != 0x80 { end += 1 }
             i += 1
         }
@@ -1485,20 +1413,9 @@ priv fn Checker.too_long_due_to_comment_after_modifier(checker: Checker, start: 
 /// The body of a heredoc literal through its terminator, as whole lines (no
 /// final newline).
 priv fn Checker.heredoc_range(checker: Checker, node: prism.Node) -> Option<(u64, u64)> {
-    let (opening, body_start, closing): (Option<prism.Location>, Option<u64>, Option<prism.Location>) = if node.as_string_node() is .Some(s) {
-        (s.opening_loc(), .Some(s.content_loc().start()), s.closing_loc())
-    } else if node.as_interpolated_string_node() is .Some(s) {
-        (s.opening_loc(), first_start(s.parts()), s.closing_loc())
-    } else if node.as_x_string_node() is .Some(s) {
-        (.Some(s.opening_loc()), .Some(s.content_loc().start()), .Some(s.closing_loc()))
-    } else if node.as_interpolated_x_string_node() is .Some(s) {
-        (.Some(s.opening_loc()), first_start(s.parts()), .Some(s.closing_loc()))
-    } else {
-        return .None
-    }
-    if !opening?.as_slice().starts_with(b"<<") { return .None }
-    let close_start = closing?.start()
-    let start = std.num.min(body_start ?? close_start, close_start)
+    let heredoc = rn.cops.util.heredoc.heredoc(node)?
+    let close_start = heredoc.closing.start()
+    let start = std.num.min(heredoc.body, close_start)
     let index = checker.source.line_index()
     let begin = index.line_start(index.line_of(start))
     // The end of the terminator's line, before its line break.
@@ -1508,8 +1425,6 @@ priv fn Checker.heredoc_range(checker: Checker, node: prism.Node) -> Option<(u64
     if end > close_start && raw[end - 1] == '\r' && end < raw.len() { end -= 1 }
     .Some((begin, end))
 }
-
-priv fn first_start(parts: prism.NodeList) -> Option<u64> { .Some(parts.first()?.location().start()) }
 
 /// `heredoc_ranges_in(node)`: each heredoc's range at or below `root`, minus
 /// those inside another.

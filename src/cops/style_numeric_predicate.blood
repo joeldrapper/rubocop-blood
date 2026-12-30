@@ -142,47 +142,6 @@ priv fn method_name(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<[u8]> fro
     }
 }
 
-/// The `send` an `op_asgn` reads or a target writes, for the Prism nodes
-/// that have none of their own: its name, unless it is a `csend`.
-priv fn attribute_send_name(node: prism.Node) -> Option<[u8]> from { node } {
-    match node.kind() {
-        .CallOperatorWriteNode => {
-            let n = node.as_call_operator_write_node()?
-            if n.is_safe_navigation() { .None } else { .Some(n.read_name().as_slice()) }
-        }
-        .CallOrWriteNode => {
-            let n = node.as_call_or_write_node()?
-            if n.is_safe_navigation() { .None } else { .Some(n.read_name().as_slice()) }
-        }
-        .CallAndWriteNode => {
-            let n = node.as_call_and_write_node()?
-            if n.is_safe_navigation() { .None } else { .Some(n.read_name().as_slice()) }
-        }
-        .IndexOperatorWriteNode => if node.as_index_operator_write_node()?.is_safe_navigation() { .None } else { .Some(b"[]") }
-        .IndexOrWriteNode => if node.as_index_or_write_node()?.is_safe_navigation() { .None } else { .Some(b"[]") }
-        .IndexAndWriteNode => if node.as_index_and_write_node()?.is_safe_navigation() { .None } else { .Some(b"[]") }
-        .IndexTargetNode => if node.as_index_target_node()?.is_safe_navigation() { .None } else { .Some(b"[]=") }
-        .CallTargetNode => {
-            let n = node.as_call_target_node()?
-            if n.is_safe_navigation() { .None } else { .Some(n.name().as_slice()) }
-        }
-        _ => .None
-    }
-}
-
-/// The assigned value of an `op_asgn`, which its `send` does not hold.
-priv fn assigned_value(node: prism.Node) -> Option<prism.Node> {
-    match node.kind() {
-        .CallOperatorWriteNode => .Some(node.as_call_operator_write_node()?.value())
-        .CallOrWriteNode => .Some(node.as_call_or_write_node()?.value())
-        .CallAndWriteNode => .Some(node.as_call_and_write_node()?.value())
-        .IndexOperatorWriteNode => .Some(node.as_index_operator_write_node()?.value())
-        .IndexOrWriteNode => .Some(node.as_index_or_write_node()?.value())
-        .IndexAndWriteNode => .Some(node.as_index_and_write_node()?.value())
-        _ => .None
-    }
-}
-
 priv fn Configured.allows(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
     // Method names are UTF-8 in Ruby source here; a non-UTF-8 name
     // matches nothing a YAML string could hold.
@@ -195,9 +154,11 @@ priv fn Configured.in_allowed_method(cop: Configured, nodes: rn.cops.nodes.NodeI
     for ancestor in nodes.ancestors(id) {
         let node = nodes.node(ancestor)
         if method_name(nodes, ancestor) is .Some(name) && cop.allows(name) { return true }
-        if attribute_send_name(node) is .Some(name) {
-            let is_value = assigned_value(node) is .Some(value) && value.index() == child.index()
-            if !is_value && cop.allows(name) { return true }
+        // The `send` an `op_asgn` reads or a target writes, which has no node of
+        // its own; what an operator assigns is not below it.
+        if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) && !target.safe_navigation {
+            let is_value = target.value is .Some(value) && value.index() == child.index()
+            if !is_value && cop.allows(target.name) { return true }
         }
         child = node
     }
@@ -339,23 +300,12 @@ priv fn operand_of_send(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
     let receiver: Option<prism.Node> = if node.as_call_node() is .Some(call) {
         if nodes.parent_node(parent) is .Some(m) && m.kind() == .MatchWriteNode { .None } else { call.receiver() }
     } else {
-        attribute_receiver(node)
+        match rn.cops.util.attribute_target.attribute_target(node) {
+            .Some(target) => target.receiver
+            .None => .None
+        }
     }
     receiver is .Some(receiver) && receiver.index() == nodes.node(id).index()
-}
-
-priv fn attribute_receiver(node: prism.Node) -> Option<prism.Node> {
-    match node.kind() {
-        .CallOperatorWriteNode => node.as_call_operator_write_node()?.receiver()
-        .CallOrWriteNode => node.as_call_or_write_node()?.receiver()
-        .CallAndWriteNode => node.as_call_and_write_node()?.receiver()
-        .IndexOperatorWriteNode => node.as_index_operator_write_node()?.receiver()
-        .IndexOrWriteNode => node.as_index_or_write_node()?.receiver()
-        .IndexAndWriteNode => node.as_index_and_write_node()?.receiver()
-        .IndexTargetNode => .Some(node.as_index_target_node()?.receiver())
-        .CallTargetNode => .Some(node.as_call_target_node()?.receiver())
-        _ => .None
-    }
 }
 
 priv fn Configured.replacement(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode, numeric: prism.Node, operator: str) -> str {
