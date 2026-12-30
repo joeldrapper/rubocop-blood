@@ -84,7 +84,7 @@ Upstream bugs are reproduced, not fixed; they are listed under
   Signed off by Joel, 2026-12-30 ("Yep, I accept them").
 
 - **`--auto-gen-config` is not supported yet**
-  ([#484](https://github.com/joeldrapper/rubocop-native/issues/484)): it is a project of
+  ([#484](https://github.com/joeldrapper/rubocop-blood/issues/484)): it is a project of
   its own, specified in `docs/auto-gen-config.md`.
   Signed off by Joel, 2026-12-30 ("Yep, I accept them").
 

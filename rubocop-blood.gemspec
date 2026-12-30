@@ -12,7 +12,7 @@ Gem::Specification.new do |spec|
   spec.summary = "A fast, compiled replacement for RuboCop's command line."
   spec.description = "Runs RuboCop #{RuboCop::Blood::RUBOCOP_VERSION}'s cops natively: the same configuration, " \
                      'offenses and corrections in a fraction of the time. Cops from plugins still run in Ruby.'
-  spec.homepage = 'https://github.com/joeldrapper/rubocop-native'
+  spec.homepage = 'https://github.com/joeldrapper/rubocop-blood'
   spec.license = 'MIT'
   spec.required_ruby_version = '>= 4.0'
   spec.files = %w[
