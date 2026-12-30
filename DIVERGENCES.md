@@ -66,7 +66,31 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Proposed (awaiting sign-off)
 
-None.
+Found while porting to Blood. All are rare.
+
+- **Very deep nesting overflows the stack.** 1,000 nested `if`s
+  (`Style/RedundantCondition`) or 300 nested ternaries
+  (`Lint/DuplicateBranch`, `Style/IdenticalConditionalBranches`) crash the
+  run; upstream reports offenses. The stack of a task-pool thread can't be
+  set in Blood.
+- **Latin-1 sources: `"\u{e9}"` against a literal `é`.** Upstream calls the
+  two strings equal, `Lint/DuplicateElsifCondition` and
+  `Style/IdenticalConditionalBranches` don't.
+- **`- 1.a { }` under Ruby 2.7.** Upstream's block starts at the sign, ours at
+  the digit, so `Lint/EmptyBlock` and `Metrics/BlockLength` report another
+  column.
+- **`Style/Documentation` on a class whose body is only `%()`.** We report it,
+  upstream doesn't.
+- **`Style/SuperArguments` with a block parameter in a default value.** On
+  `def w(a = ->(&b) {}, c = 1) = super(a, c) { }` upstream's cop raises and
+  prints a cop error; we report nothing.
+- **`Naming/FileName` on macOS in the `C` locale.** We report a found file with
+  an accented name, upstream doesn't.
+- **System errors.** Text and exit status match upstream's in 120 of 136 cases
+  tried, less Ruby's backtraces. The rest: an unmatched quote is worded as in
+  Ruby 3.3.6, an unreadable `Gemfile.lock` is not an error, a `-r` file that
+  raises shows only its message, `--auto-gen-config` is not supported, and a
+  failed `chmod` names the reference Ruby and platform.
 
 ## Upstream bugs reproduced
 
