@@ -6,76 +6,63 @@ pub const MSG: str = "Use `rfind` instead."
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleReverseFind), notes: "0 diffs: spec corpus; src/default corpus; TargetRubyVersion 3.4/4.0/4.1, AutoCorrect false + Severity on rails, discourse and edge cases (&., _1/it, &:sym/&blk/&nil/&, op-assign, CRLF/BOM, tabs, heredocs, multibyte, Latin-1, __END__); -a/-A difftest and edge cases" }
 
-@derive(Copy)
-pub struct ReverseFind {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleReverseFind(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn ReverseFind.name(self_: ReverseFind) -> str from {} { COP_NAME }
-
-pub fn ReverseFind.configure(self_: ReverseFind, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleReverseFind(Box.new(Configured {})))
-}
-
-pub fn ReverseFind.native_autocorrect(self_: ReverseFind) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes()) }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes()) }
 
 pub fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
-    let v = Visitor { offenses: [] }
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallOperatorWriteNode]) { v.on_node(nodes.node(id)) }
-    v.offenses
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallOperatorWriteNode]) {
+        if on_node(nodes.node(id)) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub struct Visitor {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `(call _ {:reverse :reverse_each})`: the inner call's selector.
-pub fn reverse_selector(receiver: Option<prism.Node>) -> Option<prism.Location> {
-    let inner = (match (match receiver { .Some(t1_) => t1_, .None => return .None }).as_call_node() { .Some(t0_) => t0_, .None => return .None })
-    if !match (inner.name().as_slice()) {
-        k2_ if (k2_ == b"reverse" || k2_ == b"reverse_each") => true
-        _ => false
-    } || inner.arguments().is_some() || inner.block().is_some() { return .None }
-    inner.message_loc()
-}
-
-pub fn is_find(name: [u8]) -> bool {
-    match name {
-        k3_ if (k3_ == b"find" || k3_ == b"detect") => true
-        _ => false
+/// A `find`/`detect` call, or one that is being assigned to (`a.find ||= 1`).
+priv fn on_node(node: prism.Node) -> Option<rn.offense.Offense> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if !is_find(call.name().as_slice()) || call.arguments().is_some() { return .None }
+            if call.block() is .Some(block) && block.as_block_argument_node() is .Some(pass) {
+                if pass.expression()?.kind() != .SymbolNode { return .None }
+            }
+            report(call.receiver(), call.message_loc())
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            if !is_find(write.read_name().as_slice()) { return .None }
+            report(write.receiver(), write.message_loc())
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            if !is_find(write.read_name().as_slice()) { return .None }
+            report(write.receiver(), write.message_loc())
+        }
+        _ => {
+            let write = node.as_call_operator_write_node()?
+            if !is_find(write.read_name().as_slice()) { return .None }
+            report(write.receiver(), write.message_loc())
+        }
     }
 }
 
-pub fn Visitor.on_call(mut self_: Visitor, call: prism.CallNode) {
-    if !is_find(call.name().as_slice()) || call.arguments().is_some() { return }
-    if call.block() is .Some(block) && block.as_block_argument_node() is .Some(pass) && !(match pass.expression() { .Some(e) => e.as_symbol_node().is_some(), .None => false }) { return }
-    self_.report(reverse_selector(call.receiver()), call.message_loc())
-}
+priv fn is_find(name: [u8]) -> bool { name == b"find" || name == b"detect" }
 
-pub fn Visitor.report(mut self_: Visitor, inner: Option<prism.Location>, outer: Option<prism.Location>) {
-    let (.Some(inner), .Some(outer)) = (inner, outer) else { return }
-    let (begin, end) = (inner.start(), outer.end())
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: b"rfind".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-/// The old walk's `visit_*` overrides, before they recursed.
-pub fn Visitor.on_node(mut self_: Visitor, n: prism.Node) {
-    if n.as_call_node() is .Some(node) { self_.on_call(node) } else if n.as_call_or_write_node() is .Some(node) {
-        if is_find(node.read_name().as_slice()) {
-            self_.report(reverse_selector(node.receiver()), node.message_loc())
-        }
-    } else if n.as_call_and_write_node() is .Some(node) {
-        if is_find(node.read_name().as_slice()) {
-            self_.report(reverse_selector(node.receiver()), node.message_loc())
-        }
-    } else if n.as_call_operator_write_node() is .Some(node) && is_find(node.read_name().as_slice()) {
-        self_.report(reverse_selector(node.receiver()), node.message_loc())
-    }
+/// The offense when `receiver` is `(call _ {:reverse :reverse_each})`, from its
+/// selector to `selector`.
+priv fn report(receiver: Option<prism.Node>, selector: Option<prism.Location>) -> Option<rn.offense.Offense> {
+    let inner = receiver?.as_call_node()?
+    let name = inner.name().as_slice()
+    if (name != b"reverse" && name != b"reverse_each") || inner.arguments().is_some() || inner.block().is_some() { return .None }
+    let begin = inner.message_loc()?.start()
+    let end = selector?.end()
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, b"rfind".to_vec())]))
 }

@@ -2,13 +2,13 @@ namespace rn.cops.style_redundant_sort
 
 pub const COP_NAME: str = "Style/RedundantSort"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantSort), notes: "zero diffs: spec corpus, real repos (own/default config, TargetRubyVersion 3.4), ParserEngine/TargetRubyVersion 2.7/3.3/3.4 sign-folding fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures; difftest -a/-A real repos and -A spec corpus" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct RedundantSort {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let safe = rn.runner.correct.safe_autocorrect(cop_config)
+    .Ok(.StyleRedundantSort(Box.new(Configured { safe, whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
 @derive(Copy)
@@ -19,296 +19,218 @@ pub struct Configured {
     whitequark: bool
 }
 
-pub fn RedundantSort.name(self_: RedundantSort) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.source, file.nodes()) }
 
-pub fn RedundantSort.configure(self_: RedundantSort, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantSort(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn RedundantSort.native_autocorrect(self_: RedundantSort) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let offenses = check(file.source, file.nodes(), self_.whitequark)
-    for o in mut offenses { o.correction_safe = self_.safe }
-    offenses
-}
-
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { whitequark, operand: Option<(u64, u64, (u64, u64))>.None, offenses: [] }, CheckerCx { source })
-    // The old walk visited each operand of an `and`/`or` with `operand` set
-    // to it, and cleared `operand` once the operand's subtree was done.
-    // Those moments, as `(id, operand)`: set (or cleared) before node `id`
-    // is reached. Innermost (earliest) on top.
-    let events: Vec<(u32, Option<(u64, u64, (u64, u64))>)> = []
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.AndNode, prism.Kind.OrNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode]) {
-        while rs.seq.last(events) is .Some((at, operand)) && at <= id {
-            events.try_pop()
-            v.operand = operand
-        }
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(n) { v.enter_call_node(v_cx, n) } else if (match (match node.as_and_node() { .Some(n) => Option.Some(n.operator_loc()), .None => Option<prism.Location>.None }) { .Some(x0_) => Option.Some(x0_), .None => (match node.as_or_node() { .Some(n) => Option.Some(n.operator_loc()), .None => Option<prism.Location>.None }) }) is .Some(op) {
-            // Left, then right: the first child is the left operand.
-            let op = (op.start(), op.end())
-            let left = id + 1
-            let right = nodes.subtree(left).end
-            events.push((nodes.subtree(id).end, Option<(u64, u64, (u64, u64))>.None))
-            events.push((right, check_operand(nodes, op, right)))
-            events.push((left, check_operand(nodes, op, left)))
-        } else if node.as_call_operator_write_node() is .Some(n) { v.enter_call_operator_write_node(v_cx, n) } else if node.as_call_or_write_node() is .Some(n) { v.enter_call_or_write_node(v_cx, n) } else if node.as_call_and_write_node() is .Some(n) { v.enter_call_and_write_node(v_cx, n) } else if node.as_index_operator_write_node() is .Some(n) { v.enter_index_operator_write_node(v_cx, n) } else if node.as_index_or_write_node() is .Some(n) { v.enter_index_or_write_node(v_cx, n) } else if node.as_index_and_write_node() is .Some(n) { v.enter_index_and_write_node(v_cx, n) }
+pub fn check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode]) {
+        if accessor(nodes.node(id)) is .Some(access) && cop.check(access, source, nodes, id) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
 /// The accessor send, as upstream's `node`.
-pub struct Accessor {
+@derive(Copy)
+struct Accessor {
     csend: bool
     receiver: prism.Node
-    dot: Option<prism.Location>
+    /// Where the accessor starts: its dot, or its selector.
+    begin: u64
     /// `loc.selector`: the method name, or `[...]` for an index call.
     selector_begin: u64
     name: [u8]
-    /// Parser arguments (a block pass included).
-    args: Vec<prism.Node>
+    arguments: Option<prism.ArgumentsNode>
+    block_pass: Option<prism.BlockArgumentNode>
     /// End of the Parser `send` (without a literal block).
     end: u64
-    /// The `and`/`or` operator when the send is a direct operand of one.
-    operator: Option<(u64, u64)>
+    /// A `CallNode` without a literal block, which can be a direct operand of
+    /// `and`/`or`.
+    operand: bool
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-}
-
-pub struct Checker {
-    whitequark: bool
-    /// `(begin, end, operator)` of the operand of the `and`/`or` being
-    /// visited.
-    operand: Option<(u64, u64, (u64, u64))>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn parser_args(args: Option<prism.ArgumentsNode>, block_pass: Option<prism.BlockArgumentNode>) -> Vec<prism.Node> {
-    let out: Vec<prism.Node> = ((match args { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o2_: Vec<prism.Node> = []
-        for x1_ in a.arguments().iter() { o2_.push(x1_) }
-        o2_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if block_pass is .Some(b) { out.push(b.as_node()) }
-    out
-}
-
-/// `(int 0)` / `(int -1)`: the literal's value. The Parser gem (not the
-/// Prism translation) also reads a `-`/`+` separated from an unsigned
-/// integer literal by blanks, newlines or comments (`- 1`, a `-@` call in
-/// Prism) as one signed literal.
-pub fn int_arg(node: prism.Node, whitequark: bool) -> Option<i8> {
-    if node.as_integer_node() is .Some(n) {
-        return match (match magnitude(n) { .Some(t3_) => t3_, .None => return .None }) {
-            (_, 0) => .Some(0)
-            (true, 1) => .Some(-1)
-            _ => .None
+/// `node` as a send of `first`, `last`, `[]`, `at` or `slice`.
+priv fn accessor(node: prism.Node) -> Option<Accessor> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let name = call.name().as_slice()
+            if !is_accessor(name) { return .None }
+            let block_pass: Option<prism.BlockArgumentNode> = .None
+            let literal = false
+            if call.block() is .Some(block) {
+                block_pass = block.as_block_argument_node()
+                literal = block.kind() == .BlockNode
+            }
+            let (_, end) = rn.shapes.send_range(call)
+            let selector = call.message_loc()?.start()
+            .Some(Accessor { csend: call.is_safe_navigation(), receiver: call.receiver()?, begin: start_of(call.call_operator_loc(), selector), selector_begin: selector, name, arguments: call.arguments(), block_pass, end, operand: !literal })
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            attribute(write.is_safe_navigation(), write.receiver(), start_of_dot(write.call_operator_loc()), write.message_loc())
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            attribute(write.is_safe_navigation(), write.receiver(), start_of_dot(write.call_operator_loc()), write.message_loc())
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            attribute(write.is_safe_navigation(), write.receiver(), start_of_dot(write.call_operator_loc()), write.message_loc())
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            .Some(Accessor { csend: write.is_safe_navigation(), receiver: write.receiver()?, begin: start_of(write.call_operator_loc(), write.opening_loc().start()), selector_begin: write.opening_loc().start(), name: b"[]", arguments: write.arguments(), block_pass: write.block(), end: write.closing_loc().end(), operand: false })
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            .Some(Accessor { csend: write.is_safe_navigation(), receiver: write.receiver()?, begin: start_of(write.call_operator_loc(), write.opening_loc().start()), selector_begin: write.opening_loc().start(), name: b"[]", arguments: write.arguments(), block_pass: write.block(), end: write.closing_loc().end(), operand: false })
+        }
+        _ => {
+            let write = node.as_index_and_write_node()?
+            .Some(Accessor { csend: write.is_safe_navigation(), receiver: write.receiver()?, begin: start_of(write.call_operator_loc(), write.opening_loc().start()), selector_begin: write.opening_loc().start(), name: b"[]", arguments: write.arguments(), block_pass: write.block(), end: write.closing_loc().end(), operand: false })
         }
     }
-    if !whitequark { return .None }
-    let call = (match node.as_call_node() { .Some(t4_) => t4_, .None => return .None })
-    let negate = match call.name().as_slice() {
-        k5_ if k5_ == b"-@" => true
-        k6_ if k6_ == b"+@" => false
-        _ => return .None
-    }
-    if call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() || call.opening_loc().is_some() { return .None }
-    let msg = (match call.message_loc() { .Some(t7_) => t7_, .None => return .None })
-    if msg.as_slice() != b"-" && msg.as_slice() != b"+" { return .None }
-    let recv = (match call.receiver() { .Some(t8_) => t8_, .None => return .None })
-    let int = (match recv.as_integer_node() { .Some(t9_) => t9_, .None => return .None })
-    // `- -1` stays a `-@` send on `(int -1)`.
-    if !(match rs.seq.first(recv.location().as_slice()) { .Some(x10_) => rs.byte.is_ascii_digit(x10_), .None => false }) { return .None }
-    match (match magnitude(int) { .Some(t11_) => t11_, .None => return .None }) {
-        (false, 0) => .Some(0)
-        (false, 1) if negate => .Some(-1)
-        _ => .None
-    }
 }
 
-/// `(negative, magnitude)` of a literal that fits in a `u32`.
-pub fn magnitude(n: prism.IntegerNode) -> Option<(bool, u64)> {
-    let value = n.value()
-    let (neg, digits) = value.to_u32_digits()
-    let magnitude: u64 = match rs.seq.rposition(digits, { d => d != 0 }) {
-        .None => 0
-        .Some(0) => digits[0].to_u64()
-        .Some(_) => return .None
+/// The reader of `a.first += 1`.
+priv fn attribute(csend: bool, receiver: Option<prism.Node>, dot: Option<u64>, selector: Option<prism.Location>) -> Option<Accessor> {
+    let selector = selector?
+    let name = selector.as_slice()
+    if !is_accessor(name) { return .None }
+    .Some(Accessor { csend, receiver: receiver?, begin: dot ?? selector.start(), selector_begin: selector.start(), name, arguments: .None, block_pass: .None, end: selector.end(), operand: false })
+}
+
+priv fn start_of_dot(dot: Option<prism.Location>) -> Option<u64> {
+    .Some(dot?.start())
+}
+
+priv fn start_of(dot: Option<prism.Location>, otherwise: u64) -> u64 { start_of_dot(dot) ?? otherwise }
+
+priv fn is_accessor(name: [u8]) -> bool { name == b"first" || name == b"last" || name == b"[]" || name == b"at" || name == b"slice" }
+
+/// The number of Parser arguments, a block pass included.
+priv fn argument_count(arguments: Option<prism.ArgumentsNode>, block_pass: Option<prism.BlockArgumentNode>) -> u64 {
+    let count: u64 = if block_pass.is_some() { 1 } else { 0 }
+    if arguments is .Some(list) { count += list.arguments().len() }
+    count
+}
+
+priv fn Configured.check(cop: Configured, access: Accessor, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    // `first`/`last` take nothing, the others the literal `0` or `-1`.
+    let count = argument_count(access.arguments, access.block_pass)
+    let index: Option<i8> = if access.name == b"first" || access.name == b"last" {
+        if count != 0 { return .None }
+        .None
+    } else {
+        if count != 1 { return .None }
+        let only = match access.arguments {
+            .Some(list) => list.arguments().at(0)
+            .None => access.block_pass?.as_node()
+        }
+        .Some(literal_index(only, cop.whitequark)?)
     }
-    .Some((neg && magnitude != 0, magnitude))
+    let sort = access.receiver.as_call_node()?
+    let sort_name = sort.name().as_slice()
+    if sort_name != b"sort" && sort_name != b"sort_by" { return .None }
+    let block_pass: Option<prism.BlockArgumentNode> = .None
+    let literal = false
+    if sort.block() is .Some(block) {
+        block_pass = block.as_block_argument_node()
+        literal = block.kind() == .BlockNode
+    }
+    // A `sort` send, or a `sort`/`sort_by` with a literal block, takes no
+    // arguments; a bare `sort_by` send takes exactly one.
+    let sort_count = argument_count(sort.arguments(), block_pass)
+    let matched = if literal || sort_name == b"sort" {
+        sort_count == 0
+    } else {
+        sort_count == 1 && (index.is_none() || (!access.csend && !sort.is_safe_navigation()))
+    }
+    if !matched { return .None }
+    let sort_selector = sort.message_loc()?
+
+    let operator: Option<prism.Location> = if access.operand { operator_above(nodes, id) } else { .None }
+    let receiver = access.receiver.location()
+    let gap = source.raw[receiver.end()..access.begin]
+    let broken = std.slice.any(gap, { b => b == '\n' })
+    let blank = std.slice.all(gap, is_strip_space)
+    if operator.is_none() && broken && !blank && !joins_line(source.raw, access.end) { return .None }
+
+    let base = if access.name == b"first" || index == Option.Some(0) { "min" } else { "max" }
+    let suggestion = if sort_name == b"sort" { base.clone() } else { "${base}_by" }
+    let message = "Use `${suggestion}` instead of `${std.text.from_utf8_lossy(sort_name)}...${source.text(access.selector_begin, access.end)}`."
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.replace(sort_selector.start(), sort_selector.end(), std.bytes.of_str(suggestion))
+    if broken && blank {
+        let _ = corrector.remove(receiver.end(), access.end)
+    } else {
+        let _ = corrector.remove(access.begin, access.end)
+        // The operator moves up to follow the receiver.
+        if operator is .Some(location) {
+            let text = b" ".to_vec()
+            source.buffer_bytes(location.start(), location.end(), mut text)
+            let _ = corrector.insert_after(receiver.start(), receiver.end(), text)
+            let _ = corrector.remove(location.start(), location.end())
+        }
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, move message, sort_selector.start(), access.end).corrected_with(move corrector)
+    offense.correction_safe = cop.safe
+    .Some(move offense)
+}
+
+/// The operator of the `and`/`or` that the node is a direct operand of.
+priv fn operator_above(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Location> {
+    let parent = nodes.parent_node(id)?
+    if parent.as_and_node() is .Some(both) { return .Some(both.operator_loc()) }
+    .Some(parent.as_or_node()?.operator_loc())
+}
+
+/// Whether what follows `end` on its line lets the correction join lines.
+priv fn joins_line(src: [u8], end: u64) -> bool {
+    let at = end
+    while at < src.len() && src[at] != '\n' && is_strip_space(src[at]) { at += 1 }
+    if at == src.len() || src[at] == '\n' { return true }
+    let b = src[at]
+    b == '#' || b == '.' || b == ')' || b == ']' || b == '}' || src[at..].starts_with(b"&.")
 }
 
 /// Ruby's `String#strip` whitespace (null included).
-pub fn is_strip_space(b: u8) -> bool {
-    match b {
-        0 | '\t' | '\n' | 0x0b | 0x0c | '\r' | ' ' => true
-        _ => false
+priv fn is_strip_space(b: u8) -> bool { b == 0 || b == ' ' || (b >= '\t' && b <= '\r') }
+
+/// `(int 0)` / `(int -1)`: the literal's value. The Parser gem (not the Prism
+/// translation) also reads a `-`/`+` separated from an unsigned integer literal
+/// by blanks, newlines or comments (`- 1`, a `-@` call in Prism) as one signed
+/// literal.
+priv fn literal_index(node: prism.Node, whitequark: bool) -> Option<i8> {
+    if node.as_integer_node() is .Some(integer) {
+        let (negative, magnitude) = small_integer(integer)?
+        if magnitude == 0 { return .Some(0) }
+        return if negative && magnitude == 1 { .Some(-1) } else { .None }
     }
+    if !whitequark { return .None }
+    let call = node.as_call_node()?
+    let name = call.name().as_slice()
+    if name != b"-@" && name != b"+@" { return .None }
+    if call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() || call.opening_loc().is_some() { return .None }
+    let sign = call.message_loc()?.as_slice()
+    if sign != b"-" && sign != b"+" { return .None }
+    let receiver = call.receiver()?
+    let integer = receiver.as_integer_node()?
+    // `- -1` stays a `-@` send on `(int -1)`.
+    let digits = receiver.location().as_slice()
+    if digits.len() == 0 || digits[0] < '0' || digits[0] > '9' { return .None }
+    let (negative, magnitude) = small_integer(integer)?
+    if negative { return .None }
+    if magnitude == 0 { return .Some(0) }
+    if magnitude == 1 && name == b"-@" { .Some(-1) } else { .None }
 }
 
-pub fn strip(bytes: [u8]) -> [u8] {
-    let .Some(start) = ({
-        let o15_: Option<u64> = .None
-        let i16_: u64 = 0
-        for x14_ in bytes {
-            let b = x14_
-            if (!is_strip_space(b)) {
-                o15_ = .Some(i16_)
-                break
-            }
-            i16_ += 1
-        }
-        o15_
-    }) else { return [] }
-    let end = rs.opt.unwrap(rs.seq.rposition(bytes, { b => !is_strip_space(b) })) + 1
-    bytes[start..end]
-}
-
-pub fn Checker.operand_operator(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Option<(u64, u64)> {
-    match rs.opt.take(mut self_.operand) {
-        .Some((b, e, op)) if b == begin && e == end => .Some(op)
-        other => {
-            self_.operand = other
-            .None
-        }
+/// `(negative, magnitude)` of a literal that fits in a `u32`.
+priv fn small_integer(node: prism.IntegerNode) -> Option<(bool, u32)> {
+    let (negative, digits) = node.value().to_u32_digits()
+    for i in 1..digits.len() {
+        if digits[i] != 0 { return .None }
     }
-}
-
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, move acc: Accessor) {
-    // The accessor.
-    let arg_value = match acc.name {
-        k19_ if (k19_ == b"first" || k19_ == b"last") && acc.args.is_empty() => Option<i8>.None
-        k20_ if (k20_ == b"[]" || k20_ == b"at" || k20_ == b"slice") && acc.args.len() == 1 => {
-            match int_arg(acc.args[0], self_.whitequark) {
-                .Some(v) => Option.Some(v)
-                .None => return
-            }
-        }
-        _ => return
-    }
-    // The sort.
-    let .Some(sort) = acc.receiver.as_call_node() else { return }
-    let sort_name = sort.name().as_slice()
-    if sort_name != b"sort" && sort_name != b"sort_by" { return }
-    let block_pass = (match sort.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None })
-    let literal_block = (match sort.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    let sort_args = parser_args(sort.arguments(), block_pass)
-    // A `sort` send, or a `sort`/`sort_by` with a literal block, takes
-    // no arguments; a bare `sort_by` send takes exactly one.
-    let matched = if literal_block || sort_name == b"sort" { sort_args.is_empty() } else {
-        sort_args.len() == 1 && (arg_value.is_none() || (!acc.csend && !sort.is_safe_navigation()))
-    }
-    if !matched { return }
-    let .Some(sort_selector) = sort.message_loc() else { return }
-    let (sel_b, sel_e) = (sort_selector.start(), sort_selector.end())
-    let recv_loc = acc.receiver.location()
-    let (recv_b, recv_e) = (recv_loc.start(), recv_loc.end())
-    let accessor_start = (match acc.dot { .Some(d) => d.start(), .None => acc.selector_begin })
-    let before = self__cx.source.raw[recv_e..accessor_start]
-    let before_newline = rs.seq.contains(before, '\n')
-    let before_blank = strip(before).is_empty()
-    if acc.operator.is_none() && before_newline && !before_blank {
-        let raw = self__cx.source.raw
-        let line_end = (match ({
-            let o22_: Option<u64> = .None
-            let i23_: u64 = 0
-            for x21_ in raw[acc.end..] {
-                let b = x21_
-                if (b == '\n') {
-                    o22_ = .Some(i23_)
-                    break
-                }
-                i23_ += 1
-            }
-            o22_
-        }) { .Some(i) => acc.end + i, .None => raw.len() })
-        let rest = strip(raw[acc.end..line_end])
-        let joined = rest.is_empty() || match (rest[0]) {
-            '#' | '.' | ')' | ']' | '}' => true
-            _ => false
-        } || rest.starts_with(b"&.")
-        if !joined { return }
-    }
-    let base = if acc.name == b"first" || arg_value == Option.Some(0) { "min" } else { "max" }
-    let suggestion = if sort_name == b"sort" { base.clone() } else { "${base}_by" }
-    let message = "Use `${suggestion}` instead of `${std.text.from_utf8_lossy(sort_name)}...${self__cx.source.text(acc.selector_begin, acc.end)}`."
-    let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
-    let _ = c.replace(sel_b, sel_e, std.bytes.of_str(suggestion))
-    if before_newline && before_blank { let _ = c.remove(recv_e, acc.end) } else {
-        let _ = c.remove(accessor_start, acc.end)
-        if acc.operator is .Some((ob, oe)) {
-            let text = b" ".to_vec()
-            self__cx.source.buffer_bytes(ob, oe, mut text)
-            let _ = c.insert_after(recv_b, recv_e, text)
-            let _ = c.remove(ob, oe)
-        }
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: sel_b, end: acc.end, correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() })
-}
-
-pub fn Checker.enter_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
-    let loc = node.location()
-    let operator = self_.operand_operator(self__cx, loc.start(), loc.end())
-    if node.receiver() is .Some(receiver) && node.message_loc() is .Some(message) {
-        let block = node.block()
-        let literal_block = (match block { .Some(b) => b.as_block_node().is_some(), .None => false })
-        let block_pass = (match block { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None })
-        let (_, end) = rn.shapes.send_range(node)
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: message.start(), name: node.name().as_slice(), args: parser_args(node.arguments(), block_pass), end, operator: if literal_block { Option<(u64, u64)>.None } else { operator } })
-    }
-}
-
-pub fn Checker.enter_call_operator_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallOperatorWriteNode) {
-    self_.operand = Option<(u64, u64, (u64, u64))>.None
-    if node.receiver() is .Some(receiver) && node.message_loc() is .Some(message) {
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: message.start(), name: node.read_name().as_slice(), args: [], end: message.end(), operator: Option<(u64, u64)>.None })
-    }
-}
-
-pub fn Checker.enter_call_or_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallOrWriteNode) {
-    self_.operand = Option<(u64, u64, (u64, u64))>.None
-    if node.receiver() is .Some(receiver) && node.message_loc() is .Some(message) {
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: message.start(), name: node.read_name().as_slice(), args: [], end: message.end(), operator: Option<(u64, u64)>.None })
-    }
-}
-
-pub fn Checker.enter_call_and_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallAndWriteNode) {
-    self_.operand = Option<(u64, u64, (u64, u64))>.None
-    if node.receiver() is .Some(receiver) && node.message_loc() is .Some(message) {
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: message.start(), name: node.read_name().as_slice(), args: [], end: message.end(), operator: Option<(u64, u64)>.None })
-    }
-}
-
-pub fn Checker.enter_index_operator_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOperatorWriteNode) {
-    self_.operand = Option<(u64, u64, (u64, u64))>.None
-    if node.receiver() is .Some(receiver) {
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: node.opening_loc().start(), name: b"[]", args: parser_args(node.arguments(), node.block()), end: node.closing_loc().end(), operator: Option<(u64, u64)>.None })
-    }
-}
-
-pub fn Checker.enter_index_or_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOrWriteNode) {
-    self_.operand = Option<(u64, u64, (u64, u64))>.None
-    if node.receiver() is .Some(receiver) {
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: node.opening_loc().start(), name: b"[]", args: parser_args(node.arguments(), node.block()), end: node.closing_loc().end(), operator: Option<(u64, u64)>.None })
-    }
-}
-
-pub fn Checker.enter_index_and_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexAndWriteNode) {
-    self_.operand = Option<(u64, u64, (u64, u64))>.None
-    if node.receiver() is .Some(receiver) {
-        self_.check(self__cx, Accessor { csend: node.is_safe_navigation(), receiver, dot: node.call_operator_loc(), selector_begin: node.opening_loc().start(), name: b"[]", args: parser_args(node.arguments(), node.block()), end: node.closing_loc().end(), operator: Option<(u64, u64)>.None })
-    }
-}
-
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
-
-pub fn check_operand(nodes: rn.cops.nodes.NodeIndex, op: (u64, u64), id: u32) -> Option<(u64, u64, (u64, u64))> {
-    let loc = nodes.node(id).location()
-    Option.Some((loc.start(), loc.end(), op))
+    let magnitude: u32 = if digits.len() > 0 { digits[0] } else { 0 }
+    .Some((negative && magnitude != 0, magnitude))
 }
