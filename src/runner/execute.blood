@@ -3,13 +3,13 @@
 namespace rn.runner.execute
 
 /// Runs the inspection the options ask for; returns the exit status.
-pub fn execute(options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, cache: Option<str>, color: bool) -> i32 needs { rn.runner.Running } {
+pub fn execute(options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, cache: Option<str>, color: bool, move stdin: Option<Vec<u8>>) -> i32 needs { rn.runner.Running } {
     let store = given
     let start = std.sys.Clock.now()
     let limit = worker_limit()
     let pool = rn.bridge.pool.Pool.new(rn.bridge.pool.PoolOptions { max_workers: limit, cwd: .Some(env.cwd.clone()), ..rn.bridge.pool.PoolOptions.default() })
     let run = Run { options, pwd_path: env.cwd, pwd, cache, color, limit, pool }
-    let ended = run.inspect(mut store)
+    let ended = run.inspect(mut store, move stdin)
     let bridge = rn.bridge.pool.Pool.shutdown(move pool)
     let inspected = match move ended {
         .Ok(inspected) => move inspected
@@ -29,7 +29,7 @@ pub fn execute(options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given
     }
     if summary.fatal is .Some(fatal) {
         fatal.print(color)
-        return 2
+        return fatal.status
     }
     print_problems(summary, mut store, pwd, color)
 
@@ -117,21 +117,11 @@ priv struct Inspected {
 
 /// Finds and inspects the files. `Err` holds the status of a run that ends
 /// without inspecting: `-L`, a broken configuration, an unknown formatter.
-priv fn Run.inspect(run: Run, mut store: rn.config.loader.ConfigStore) -> Result<Inspected, i32> needs { rn.runner.Running } {
+priv fn Run.inspect(run: Run, mut store: rn.config.loader.ConfigStore, move stdin: Option<Vec<u8>>) -> Result<Inspected, i32> needs { rn.runner.Running } {
     let options = run.options
     let config = store.config(run.pwd)
     let level = if config.all_cops("FailLevel") is .Some(value) { rn.offense.Severity.parse(value.to_s()) } else { Option<rn.offense.Severity>.None }
     let minimum = rn.cli.status.minimum_severity_to_fail(options, level)
-    let stdin: Option<Vec<u8>> = .None
-    if options.stdin.is_some() {
-        match move (try read_stdin()) {
-            .Ok(bytes) => { stdin = .Some(bytes.clone()) }
-            .Err(error) => {
-                rn.runner.fatal.Fatal.raised(error).print(run.color)
-                return .Err(2)
-            }
-        }
-    }
 
     // Qualify --only/--except now (the registry is complete once the
     // working directory's config has loaded its plugins), report later.
@@ -154,7 +144,7 @@ priv fn Run.inspect(run: Run, mut store: rn.config.loader.ConfigStore) -> Result
         .Ok(found) => found.clone()
         .Err(error) => {
             rn.runner.fatal.Fatal.config(error).print(run.color)
-            return .Err(2)
+            return .Err(error.status)
         }
     }
     let rn.discovery.Targets { files, binary } = move targets
@@ -232,14 +222,6 @@ priv fn Run.inspect(run: Run, mut store: rn.config.loader.ConfigStore) -> Result
     let rn.runner.emit.Emitter { summary, .. } = move emitter
     inspected.summary = move summary
     .Ok(move inspected)
-}
-
-/// `$$stdin.binmode.read`; a closed one is empty.
-priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { rn.rstring.RubyError } {
-    match move (try std.sys.Stdio.read_all_bytes(std.u64.MAX)) {
-        .Ok(bytes) => std.bytes.Bytes.into_vec(move bytes)
-        .Err(error) => if error.kind == (.Other { code: std.os.EBADF }) { [] } else { fail rn.errno.unreadable(error.kind, "<STDIN>") }
-    }
 }
 
 priv fn Run.selection(run: Run, qualified: rn.runner.qualify.Qualified) -> rn.runner.selection.Selection needs { std.sys.Env } {
