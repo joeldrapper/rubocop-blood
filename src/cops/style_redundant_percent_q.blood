@@ -2,207 +2,131 @@ namespace rn.cops.style_redundant_percent_q
 
 pub const COP_NAME: str = "Style/RedundantPercentQ"
 
-pub const DYNAMIC_MSG: str = ", or for dynamic strings that contain double quotes"
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantPercentQ), notes: "zero diffs: spec corpus (incl. Lint/RedundantCopDisableDirective groups naming it), 5 repos (own + default config, and --only), autocorrect -a/-A --only on repos and spec corpus; edge fixtures (every delimiter, #{ in %q, escapes, multi-line, CRLF, lone CR, ISO-8859-1, binary, Shift_JIS, EUC-JP, BOM, heredoc-adjacent, &., numblock/itblock) at TargetRubyVersion 2.7 and 3.4 incl. edits and -a/-A; no options" }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantPercentQ(Box.new(Configured {}))) }
+
 @derive(Copy)
-pub struct RedundantPercentQ {
+pub struct Configured {}
 
-}
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes()) }
 
-@derive(Copy)
-pub struct Configured {
-
-}
-
-pub fn RedundantPercentQ.name(self_: RedundantPercentQ) -> str from {} { COP_NAME }
-
-pub fn RedundantPercentQ.configure(self_: RedundantPercentQ, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantPercentQ(Box.new(Configured {})))
-}
-
-pub fn RedundantPercentQ.native_autocorrect(self_: RedundantPercentQ) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes()) }
-
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { buffer: Option<Option<(Vec<u8>, Vec<u32>)>>.None, offenses: [] }, CheckerCx { source })
-    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode]) {
-        let node = nodes.node(id)
-        if node.as_string_node() is .Some(node) {
-            if node.opening_loc() is .Some(opening) && node.closing_loc() is .Some(closing) {
-                v.check(v_cx, node.location(), opening, closing, Option.Some(node.content_loc()))
-            }
-        } else if node.as_interpolated_string_node() is .Some(node) && node.opening_loc() is .Some(opening) && node.closing_loc() is .Some(closing) {
-            v.check(v_cx, node.location(), opening, closing, Option<prism.Location>.None)
-        }
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.StringNode, .InterpolatedStringNode]) {
+        if percent_q(nodes.node(id)) is .Some(literal) && literal.check(source) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
 @derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
+priv struct PercentQ {
+    opening: prism.Location
+    closing: prism.Location
+    /// Whether it is `%Q`.
+    capital: bool
+    /// The content, if Prism makes a `StringNode` of the literal.
+    content: Option<(u64, u64)>
 }
 
-pub struct Checker {
-    /// `Buffer#source` with its map to raw offsets, when it differs from
-    /// the raw bytes; built on the first `%q`/`%Q` literal.
-    buffer: Option<Option<(Vec<u8>, Vec<u32>)>>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The text Parser's buffer holds (UTF-8, CRLF turned into LF) for the raw
-/// byte range `begin..end`. Every test is a regexp on `node.source`, so
-/// scanning the raw bytes would see the `\r` of `\r\n` and, in Shift_JIS, a
-/// `\` that is the second byte of a character.
-pub fn Checker.buffer_text(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
-    if self_.buffer.is_none() { self_.buffer = .Some(self__cx.source.buffer_source()) }
-    match self_.buffer {
-        .Some(.Some((buf, map))) => buf[buffer_range_at(map, begin)..buffer_range_at(map, end)].to_vec()
-        _ => self__cx.source.raw[begin..end].to_vec()
+priv fn percent_q(node: prism.Node) -> Option<PercentQ> {
+    if node.as_string_node() is .Some(string) {
+        let content = string.content_loc()
+        return delimited(string.opening_loc(), string.closing_loc(), .Some((content.start(), content.end())))
     }
+    let string = node.as_interpolated_string_node()?
+    delimited(string.opening_loc(), string.closing_loc(), .None)
 }
 
-/// `check(node)` for a literal with `loc.begin`/`loc.end`; `content` is
-/// a `StringNode`'s content range (whether Parser makes it a `str` is
-/// decided here), `None` for an `InterpolatedStringNode` (a `dstr`).
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, loc: prism.Location, opening: prism.Location, closing: prism.Location, content: Option<prism.Location>) {
-    let (begin, end) = (loc.start(), loc.end())
-    let raw = self__cx.source.raw[begin..end]
-    if !(raw.starts_with(b"%q") || raw.starts_with(b"%Q")) { return }
-    let capital = raw.starts_with(b"%Q")
-    // `node.str_type?`: Parser splits a multi-line static literal into a
-    // `dstr` of its lines.
-    let str_type = (match content { .Some(c) => ({
-        let text = self_.buffer_text(self__cx, c.start(), c.end())
-        rn.cops.style_string_literals.line_chunks(text, 0, text.len(), capital).len() <= 1
-    }), .None => false })
-    let text = self_.buffer_text(self__cx, begin, end)
-    let s = text[..]
-    // interpolated_quotes?
-    if rs.seq.contains(s, '\'') && rs.seq.contains(s, '"') { return }
-    // allowed_percent_q?
-    let allowed = if capital { acceptable_capital_q(s, str_type) } else { acceptable_q(s) }
-    if allowed { return }
-    let delimiter: [u8] = if double_quotes_delimiter(s) { b"\"" } else { b"'" }
-    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin: opening.start(), end: opening.end(), replacement: delimiter.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: closing.start(), end: closing.end(), replacement: delimiter.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    let message = "Use `${if capital { "%Q" } else { "%q" }}` only for strings that contain both single quotes and double quotes${if capital { DYNAMIC_MSG } else { "" }}."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+priv fn delimited(opening: Option<prism.Location>, closing: Option<prism.Location>, content: Option<(u64, u64)>) -> Option<PercentQ> {
+    let opening = opening?
+    let text = opening.as_slice()
+    if !text.starts_with(b"%q") && !text.starts_with(b"%Q") { return .None }
+    .Some(PercentQ { opening, closing: closing?, capital: text[1] == 'Q', content })
 }
 
-/// `STRING_INTERPOLATION_REGEXP` (`/#\{.+\}/`): a `#{` followed, on the same
-/// line, by at least one character and then a `}`.
-pub fn interpolation_like(s: [u8]) -> bool {
-    ({
-        let o1_ = false
-        for x0_ in 0..rs.num.saturating_sub(s.len(), 1) {
-            let i = x0_
-            if (({
-                s[i] == '#' && s[i + 1] == '{' && ({
-                    let rest = s[i + 2..]
-                    let line = (match ({
-                        let o3_: Option<u64> = .None
-                        let i4_: u64 = 0
-                        for x2_ in rest {
-                            let b = x2_
-                            if (b == '\n') {
-                                o3_ = .Some(i4_)
-                                break
-                            }
-                            i4_ += 1
-                        }
-                        o3_
-                    }) { .Some(n) => rest[..n], .None => rest })
-                    ({
-                        let o6_ = false
-                        let n7_: u64 = 0
-                        for x5_ in line {
-                            n7_ += 1
-                            if n7_ <= 1 { continue }
-                            let b = x5_
-                            if (b == '}') {
-                                o6_ = true
-                                break
-                            }
-                        }
-                        o6_
-                    })
-                })
-            })) {
-                o1_ = true
-                break
-            }
+/// Every test is a regexp on `node.source`, so on the buffer's text (UTF-8, with
+/// LF for CRLF): the raw bytes have the `\r` of `\r\n` and, in Shift_JIS, a `\`
+/// that is the second byte of a character.
+priv fn PercentQ.check(literal: PercentQ, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (opening, closing) = (literal.opening, literal.closing)
+    let text: Vec<u8> = []
+    source.buffer_bytes(opening.start(), closing.end(), mut text)
+    let has_single = std.bytes.find_byte_opt(text, '\'').is_some()
+    let quotes = double_quotes(text)
+    // `interpolated_quotes?`
+    if has_single && quotes.any() { return .None }
+    if literal.capital {
+        // `acceptable_capital_q?`
+        if quotes.any() && ((quotes.escaped && quotes.unescaped) || interpolation_like(text) || (rn.cops.style_string_literals.double_quotes_required(text) && literal.is_str(source))) { return .None }
+    } else if escaped_non_backslash(text) || (has_single && interpolation_like(text)) {
+        // `acceptable_q?`
+        return .None
+    }
+    // `double_quotes_delimiter?`: `/\A%Q[^"]+\z|'/`, or a `%Q` with an escaped `"`.
+    let delimiter = if has_single || (literal.capital && (quotes.escaped || !quotes.any())) { b"\"" } else { b"'" }
+    let message = if literal.capital { "Use `%Q` only for strings that contain both single quotes and double quotes, or for dynamic strings that contain double quotes." } else { "Use `%q` only for strings that contain both single quotes and double quotes." }
+    .Some(rn.offense.Offense.new(COP_NAME, message, opening.start(), closing.end()).corrected_by([
+        rn.offense.Edit.replace(opening.start(), opening.end(), delimiter.to_vec()),
+        rn.offense.Edit.replace(closing.start(), closing.end(), delimiter.to_vec()),
+    ]))
+}
+
+/// `str_type?`: Parser splits a static literal of many lines into a `dstr`.
+priv fn PercentQ.is_str(literal: PercentQ, source: rn.source.SourceFile) -> bool {
+    let .Some((begin, end)) = literal.content else { return false }
+    let content: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut content)
+    !rn.cops.style_percent_literal_delimiters.percent_literal.is_split(content, literal.capital)
+}
+
+/// Whether there is a `"` after a maximal run of backslashes of odd length
+/// (`ESCAPED_QUOTE`), and one after a run of even length (`UNESCAPED_QUOTE`).
+@derive(Copy)
+priv struct DoubleQuotes {
+    escaped: bool
+    unescaped: bool
+}
+
+priv fn DoubleQuotes.any(quotes: DoubleQuotes) -> bool { quotes.escaped || quotes.unescaped }
+
+priv fn double_quotes(text: [u8]) -> DoubleQuotes {
+    let quotes = DoubleQuotes { escaped: false, unescaped: false }
+    let backslashes: u64 = 0
+    for byte in text {
+        if byte == '"' {
+            if backslashes % 2 == 1 { quotes.escaped = true } else { quotes.unescaped = true }
         }
-        o1_
-    })
+        backslashes = if byte == '\\' { backslashes + 1 } else { 0 }
+    }
+    quotes
 }
 
-/// `src.scan(/\\./).any?(ESCAPED_NON_BACKSLASH)`: a backslash pair (scanned
-/// left to right, `.` not matching a newline) whose second character is not
-/// a backslash.
-pub fn escaped_non_backslash(s: [u8]) -> bool {
-    let i: u64 = 0
-    while i < s.len() {
-        if s[i] == '\\' && i + 1 < s.len() && s[i + 1] != '\n' {
-            if s[i + 1] != '\\' { return true }
-            i += 2
-        } else { i += 1 }
+/// `STRING_INTERPOLATION_REGEXP` (`/#\{.+\}/`): a `#{` followed, on the same line,
+/// by at least one character and then a `}`.
+priv fn interpolation_like(text: [u8]) -> bool {
+    let at = std.bytes.find(text, 0, text.len(), b"#{")
+    while at < text.len() {
+        let line_end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if at + 3 < line_end && std.bytes.find_byte(text, at + 3, line_end, '}') < line_end { return true }
+        at = std.bytes.find(text, at + 2, text.len(), b"#{")
     }
     false
 }
 
-/// Whether some `"` is preceded by a maximal run of backslashes of odd
-/// (`ESCAPED_QUOTE`) or even (`UNESCAPED_QUOTE`) length.
-pub fn quote_with_backslash_run(s: [u8], odd: bool) -> bool {
-    ({
-        let o9_ = false
-        let i15_: u64 = 0
-        for x16_ in s {
-            let x8_ = (i15_, x16_)
-            i15_ += 1
-            let (i, b) = x8_
-            if (({
-                b == '"' && ({
-                    let run = ({
-                        let o11_: u64 = 0
-                        let v14_ = s[..i]
-                        for i13_ in 0..v14_.len() {
-                            let q12_ = v14_[v14_.len() - 1 - i13_]
-                            let c = q12_
-                            if !(c == '\\') { break }
-                            o11_ += 1
-                        }
-                        o11_
-                    })
-                    (run % 2 == 1) == odd
-                })
-            })) {
-                o9_ = true
-                break
-            }
+/// `src.scan(/\\./).any?(ESCAPED_NON_BACKSLASH)`: a backslash pair (scanned left
+/// to right, `.` not matching a newline) whose second character is not a
+/// backslash.
+priv fn escaped_non_backslash(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text[i] == '\\' && text[i + 1] != '\n' {
+            if text[i + 1] != '\\' { return true }
+            i += 1
         }
-        o9_
-    })
+        i += 1
+    }
+    false
 }
-
-pub fn acceptable_q(s: [u8]) -> bool {
-    if interpolation_like(s) && rs.seq.contains(s, '\'') { return true }
-    escaped_non_backslash(s)
-}
-
-pub fn acceptable_capital_q(s: [u8], str_type: bool) -> bool {
-    rs.seq.contains(s, '"') && (interpolation_like(s) || (str_type && rn.cops.style_string_literals.double_quotes_required(s)) || (quote_with_backslash_run(s, true) && quote_with_backslash_run(s, false)))
-}
-
-/// `double_quotes_delimiter?`: `/\A%Q[^"]+\z|'/`, or a `%Q` with an escaped `"`.
-pub fn double_quotes_delimiter(s: [u8]) -> bool {
-    if rs.seq.contains(s, '\'') { return true }
-    if rs.bytes.strip_prefix(s, b"%Q") is .Some(rest) && !rest.is_empty() && !rs.seq.contains(rest, '"') { return true }
-    s.starts_with(b"%Q") && quote_with_backslash_run(s, true)
-}
-
-pub fn buffer_range_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }
