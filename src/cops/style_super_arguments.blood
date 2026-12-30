@@ -16,15 +16,34 @@ pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config
 @derive(Copy)
 pub struct Configured {}
 
-pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } { check(file.source.raw, file.nodes()) }
-
-priv fn check(source: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
     let offenses: Vec<rn.offense.Offense> = []
-    for id in nodes.ids_of(.SuperNode) {
-        let .Some(call) = nodes.node(id).as_super_node() else { continue }
-        if enclosing_def(source, nodes, call) is .Some(method) && check_super(nodes, call, method) is .Some(offense) { offenses.push(move offense) }
+    for found in check(file.source.raw, file.nodes()) {
+        match found {
+            .Offense(offense) => offenses.push(offense.clone())
+            .Raised { at, method } => {
+                let (line, column) = file.source.line_index().line_col(at)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `${method}' for nil" })
+            }
+        }
     }
     move offenses
+}
+
+/// What upstream makes of a `super`.
+enum Found {
+    Offense(rn.offense.Offense)
+    /// It asks a missing argument for `method`.
+    Raised { at: u64, method: str }
+}
+
+priv fn check(source: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<Found> needs { std.sys.Env } {
+    let all: Vec<Found> = []
+    for id in nodes.ids_of(.SuperNode) {
+        let .Some(call) = nodes.node(id).as_super_node() else { continue }
+        if enclosing_def(source, nodes, call) is .Some(method) && check_super(nodes, call, method) is .Some(found) { all.push(move found) }
+    }
+    move all
 }
 
 /// `find_def_node`: the method that the `super` is in. A block hides it, unless
@@ -61,7 +80,7 @@ priv fn has_equal_arguments(source: [u8], left: prism.SuperNode, right: prism.Su
     true
 }
 
-priv fn check_super(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode, method: prism.DefNode) -> Option<rn.offense.Offense> {
+priv fn check_super(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode, method: prism.DefNode) -> Option<Found> {
     let parameters: Vec<Parameter> = []
     if method.parameters() is .Some(list) {
         if destructures(list) { return .None }
@@ -73,11 +92,14 @@ priv fn check_super(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode, metho
     if parameters.len() != arguments.len() + (if ignores_block { 1u64 } else { 0u64 }) { return .None }
     for i in 0..parameters.len() {
         if has_block && parameters[i] is .Block(_) { continue }
-        if i >= arguments.len() || !is_forwarded(nodes, method, parameters[i], arguments[i]) { return .None }
+        // A `&b` in a default value counts as the block of the method, so the
+        // last parameter is compared with `nil`.
+        if i == arguments.len() { return .Some(.Raised { at: call.location().start(), method: parameters[i].asks()? }) }
+        if !is_forwarded(nodes, method, parameters[i], arguments[i]) { return .None }
     }
     let message = if parameters.len() == arguments.len() { MSG } else { MSG_INLINE_BLOCK }
     let (begin, end) = (call.location().start(), super_end(call))
-    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, b"super".to_vec())]))
+    .Some(.Offense(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, b"super".to_vec())])))
 }
 
 /// Whether a parameter of the method itself is a `(a, b)`.
@@ -98,6 +120,19 @@ enum Parameter {
     Forward
     /// A block-local variable.
     Shadow
+}
+
+/// The first method that upstream calls on the argument to compare the
+/// parameter with, if it looks at the argument at all.
+priv fn Parameter.asks(parameter: Parameter) -> Option<str> {
+    match parameter {
+        .Positional(_) => .Some("lvar_type?")
+        .Rest(name) => .Some(if name.is_some() { "splat_type?" } else { "forwarded_restarg_type?" })
+        .Keyword(_) => .Some("pair_type?")
+        .KeywordRest(name) => .Some(if name.is_some() { "kwsplat_type?" } else { "forwarded_kwrestarg_type?" })
+        .Forward => .Some("forwarded_args_type?")
+        .Block(_) | .Shadow => .None
+    }
 }
 
 /// `def_node.argument_list`, which upstream collects from all descendants: the
