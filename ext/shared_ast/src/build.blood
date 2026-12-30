@@ -1,0 +1,91 @@
+/// Materialize the runner's postorder stream (src/bridge/ast.blood). All
+/// handles index a GC-rooted Ruby array. No Ruby pointer lives in Blood.
+namespace shared_ast
+
+extern service Ruby {
+    @indirect fn call(callback: u64, ctx: u64, receiver: i64, method: std.ffi.CStr, args: [i64]) -> i64
+}
+
+// Initial slots are supplied by ruby/shared_ast.rb. Slot zero is nil.
+// Negative arguments to rn_ast_call stand for immediate integers.
+const BUFFER: i64 = 1
+const SOURCE: i64 = 2
+const RANGE: i64 = 3
+const ARRAY: i64 = 4
+const BUILDER: i64 = 5
+const COMMENT: i64 = 6
+const COMMENTS: i64 = 7
+
+priv fn num(n: u32) -> i64 { -1 - n.to_i64() }
+
+@export("rn_ast_build")
+pub fn build(callback: u64, ctx: u64, data: [u32]) -> i64 {
+    // The Ruby shim supplies its own protected call function. The shared
+    // library never needs to resolve symbols from the embedding process.
+    provide { std.Unsafe } { provide { Ruby } { decode(callback, ctx, data) } }
+}
+
+priv fn decode(callback: u64, ctx: u64, data: [u32]) -> i64 needs { Ruby } {
+    let stack: Vec<i64> = []
+    let fields: Vec<i64> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let op = data[i]
+        i += 1
+        if op == 0 {
+            stack.push(0)
+        } else if op <= 4 {
+            if i+2 > data.len() { return 0 }
+            let start = data[i]
+            let end = data[i+1]
+            i += 2
+            if end < start { return 0 }
+            if op == 4 {
+                let loc = Ruby.call(callback, ctx, RANGE, c"new", [BUFFER, num(start), num(end)])
+                let comment = Ruby.call(callback, ctx, COMMENT, c"new", [loc])
+                let _ = Ruby.call(callback, ctx, COMMENTS, c"push", [comment])
+            } else {
+                let text = Ruby.call(callback, ctx, SOURCE, c"byteslice", [num(start), num(end-start)])
+                if op == 1 { stack.push(Ruby.call(callback, ctx, text, c"freeze", [])) }
+                if op == 2 { stack.push(Ruby.call(callback, ctx, text, c"to_sym", [])) }
+                if op == 3 { stack.push(Ruby.call(callback, ctx, text, c"to_i", [])) }
+            }
+        } else if op == 5 || op == 6 {
+            stack.push(if op == 5 { 19 } else { 20 }) // :[] and :[]=
+        } else if op == 7 {
+            if stack.is_empty() { return 0 }
+            let name = stack[stack.len()-1]
+            let setter = Ruby.call(callback, ctx, name, c"+", [21])
+            stack[stack.len()-1] = Ruby.call(callback, ctx, setter, c"to_sym", [])
+        } else if op == 8 {
+            stack.push(22) // :lambda
+        } else {
+            if op < 23 || op > 67 || i+3 > data.len() { return 0 }
+            let children = data[i].to_u64()
+            let map = data[i+1].to_i64()
+            let count = data[i+2].to_u64()
+            i += 3
+            if map < 8 || map > 18 || count > 6 || i + count*2 > data.len() || children > stack.len() { return 0 }
+            fields.clear()
+            for _ in 0..count {
+                let a = data[i]
+                let b = data[i+1]
+                i += 2
+                if a == std.u32.MAX { fields.push(0) } else { fields.push(Ruby.call(callback, ctx, RANGE, c"new", [BUFFER, num(a), num(b)])) }
+            }
+            // Assignment maps get their operator after construction.
+            let loc: i64 = 0
+            if (map == 12 && count == 3) || (map == 11 && count == 4) || (map == 10 && count == 6) {
+                let base = Ruby.call(callback, ctx, map, c"new", fields[..count-1])
+                loc = Ruby.call(callback, ctx, base, c"with_operator", [fields[count-1]])
+            } else {
+                loc = Ruby.call(callback, ctx, map, c"new", fields)
+            }
+            let at = stack.len() - children
+            let args = Ruby.call(callback, ctx, ARRAY, c"[]", stack[at..])
+            stack.truncate(at)
+            stack.push(Ruby.call(callback, ctx, BUILDER, c"n", [op.to_i64(), args, loc]))
+        }
+    }
+    if stack.len() == 1 { stack[0] } else { 0 }
+}

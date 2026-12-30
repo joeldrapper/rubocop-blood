@@ -66,6 +66,11 @@ figures are medians of seven runs of the compiled CLI on a 16-core Mac,
 including startup. Set `RUBOCOP_BLOOD_STATS=1` to see how much time your
 project spends in Ruby.
 
+The gem includes a [shared AST extension](docs/development.md#shared-ast-extension).
+Compatible workers automatically reuse the native parse tree to build the
+Ruby objects that cops expect. If the extension can't load or can't translate
+the whole file, RuboCop parses it as usual.
+
 ### A quick local check
 
 Use `--native-only` (or `--native`) to skip checks that need a Ruby worker.

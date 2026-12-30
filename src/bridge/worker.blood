@@ -129,6 +129,7 @@ struct Child {
     socket: Option<std.os.Fd> = .None
     /// Where the helper reports how a forked worker ended.
     status: Option<std.os.Fd> = .None
+    ast: Option<std.os.Fd> = .None
 }
 
 priv fn Child.write_some(mut child: Child, data: [u8]) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
@@ -145,8 +146,9 @@ priv fn Child.read_stdout_within(mut child: Child, mut input: std.bytes.Bytes, w
 }
 
 priv fn Child.close(move child: Child) needs { std.sys.Process, std.os.Libc } {
-    let Child { process, socket, status, .. } = move child
+    let Child { process, socket, status, ast, .. } = move child
     if move status is .Some(fd) { std.os.close_quiet(move fd) }
+    if move ast is .Some(fd) { std.os.close_quiet(move fd) }
     process.drain_with { move p => { let _ = try std.sys.IoChild.close_exit(move p) } }
     if move socket is .Some(fd) { std.os.close_quiet(move fd) }
 }
@@ -180,8 +182,8 @@ pub fn Worker.launch(launch: Launch, options: SpawnOptions, stop: Atomic<bool>) 
     handshake(move connected, options.timeout, stop)
 }
 
-pub fn Worker.forked(move socket: std.os.Fd, move status: std.os.Fd, pid: u64, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
-    handshake(Child { socket: .Some(move socket), status: .Some(move status), pid }, timeout, stop)
+pub fn Worker.forked(move socket: std.os.Fd, move status: std.os.Fd, move file: Option<std.os.Fd>, pid: u64, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    handshake(Child { socket: .Some(move socket), status: .Some(move status), ast: move file, pid }, timeout, stop)
 }
 
 priv fn handshake(move child: Child, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
@@ -200,6 +202,16 @@ priv fn handshake(move child: Child, timeout: Option<std.time.Duration>, stop: A
     }
     worker.boot_us = rn.bridge.protocol.u64_of(root, "boot_us") ?? 0
     .Ok(move worker)
+}
+
+/// Publish only a complete translation for the upcoming inspect request.
+pub fn Worker.publish(worker: Worker, tree: prism.Tree) needs { std.os.Libc } {
+    let .Some(fd) = worker.child.ast else { return }
+    let .Some(data) = rn.bridge.ast.encode(tree) else { return }
+    if (try fd.pwrite(data, 8)).ok() != .Some(data.len()) { return }
+    let seq: Vec<u8> = []
+    seq.push_u64_le(worker.seq + 1)
+    let _ = try fd.pwrite(seq, 0)
 }
 
 /// Sends one request and waits for its response, which replaces `response`.

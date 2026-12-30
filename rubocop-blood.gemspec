@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'lib/rubocop/blood/version'
+require_relative 'ruby/ast_extension'
 
 # Built by script/build_gem.rb, which compiles libexec/rubocop-blood for the
 # platform first.
@@ -18,7 +19,9 @@ Gem::Specification.new do |spec|
   spec.files = %w[
     LICENSE README.md THIRD-PARTY-NOTICES.md exe/rubocop-blood lib/rubocop-blood.rb
     lib/rubocop/blood/version.rb libexec/rubocop-blood ruby/config_helper.rb ruby/worker.rb
+    ruby/ast_extension.rb ruby/shared_ast.rb
   ]
+  spec.files.concat(RuboCopBloodAST.files(spec.platform.to_s))
   spec.bindir = 'exe'
   spec.executables = ['rubocop-blood']
   spec.metadata['rubygems_mfa_required'] = 'true'

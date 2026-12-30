@@ -89,8 +89,8 @@ require 'timeout'
 module RuboCopBloodWorker
   PROTOCOL_VERSION = 8
 
-  def self.run(input, output)
-    Server.new(input, output).run
+  def self.run(input, output, shared = nil)
+    Server.new(input, output, shared).run
   rescue ProtocolError, JSON::ParserError => e
     warn "rubocop-blood worker #{Process.pid}: protocol error: #{e.message}"
     exit 3
@@ -111,6 +111,9 @@ module RuboCopBloodWorker
       source = source_buffer.source
       options = prism_options
       offsets = build_offset_cache(source)
+      if (shared = Thread.current[:rubocop_blood_ast]) && (built = shared.build(source_buffer, @builder))
+        return [*built, lex_later(source_buffer, options, offsets)]
+      end
       result = unwrap(Prism.parse(source, **options), offsets)
       ast = build_ast(result.value, offsets) if result.success?
       [ast, build_comments(result.comments, offsets), lex_later(source_buffer, options, offsets)]
@@ -447,7 +450,8 @@ module RuboCopBloodWorker
   end
 
   class Server
-    def initialize(input, output)
+    def initialize(input, output, shared = nil)
+      @shared = shared
       @in = input
       @out = output
       @configs = {}
@@ -466,6 +470,7 @@ module RuboCopBloodWorker
         write(response)
         break if header['op'] == 'shutdown'
       end
+      @shared&.report
     end
 
     private
@@ -573,7 +578,11 @@ module RuboCopBloodWorker
 
       t0 = RuboCopBloodWorker.now_us
       begin
-        ps = processed_source(entry, path, src)
+        ps = if @shared
+               @shared.during(header.fetch('seq'), path, src) { processed_source(entry, path, src) }
+             else
+               processed_source(entry, path, src)
+             end
         install_disabled_ranges(ps, header['disabled'])
         t1 = RuboCopBloodWorker.now_us
         cops = cop_set.cops_for(path)

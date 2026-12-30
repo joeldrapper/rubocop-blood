@@ -16,12 +16,13 @@ pub fn prewarm(pool: rn.bridge.pool.Pool, store: rn.config.loader.ConfigStore, c
 
 /// A worker's own socket, then the one its exit is reported on: the helper
 /// accepts them in this order.
-priv struct Pending { socket: std.os.Fd, status: std.os.Fd }
+priv struct Pending { socket: std.os.Fd, status: std.os.Fd, file: Option<std.os.Fd> }
 
 priv fn fork_workers(pool: rn.bridge.pool.Pool, context: rn.config.context.Context, count: u64) needs { rn.runner.Running } {
     let start = std.sys.Clock.now()
     let .Ok(ready) = rn.config.helper.call(context, request("prepare_workers", 0)) else { return }
     let .Some(path) = rn.config.helper.text_field(ready, "socket") else { return }
+    let trees = rn.config.helper.text_field(ready, "trees")
     let sockets: Vec<Pending> = Vec.new_linear()
     for _ in 0..count {
         let .Ok(socket) = move try std.os.unix_connect_nonblocking(path) else { break }
@@ -29,25 +30,33 @@ priv fn fork_workers(pool: rn.bridge.pool.Pool, context: rn.config.context.Conte
             std.os.close_quiet(move socket)
             break
         }
-        sockets.push_linear(Pending { socket, status })
+        let file: Option<std.os.Fd> = if trees is .Some(base) {
+            match move try std.sys.Fs.open("${base}${sockets.len()}", .ReadWriteCreateNew) {
+                .Ok(fd) => .Some(move fd)
+                .Err(_) => .None
+            }
+        } else { .None }
+        sockets.push_linear(Pending { socket, status, file })
     }
     // Even with no connections the second request closes the listener.
     let reply = rn.config.helper.call(context, request("fork_workers", sockets.len())).ok()
     // The helper accepts in connection order. After a pop the number left
     // is the index of the corresponding child, even after a partial fork.
     while (try sockets.pop_linear()).ok() is .Some(pair) {
-        let Pending { socket, status } = move pair
+        let Pending { socket, status, file } = move pair
         if worker_pid(reply, sockets.len()) is .Some(pid) {
-            pool.adopt(move socket, move status, pid, start)
+            pool.adopt(move socket, move status, move file, pid, start)
         } else {
+            if move file is .Some(fd) { std.os.close_quiet(move fd) }
             std.os.close_quiet(move status)
             std.os.close_quiet(move socket)
         }
     }
     sockets.drain_with { move pair =>
-        let Pending { socket, status } = move pair
+        let Pending { socket, status, file } = move pair
         std.os.close_quiet(move socket)
         std.os.close_quiet(move status)
+        if move file is .Some(fd) { std.os.close_quiet(move fd) }
     }
 }
 

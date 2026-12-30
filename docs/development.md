@@ -18,9 +18,51 @@ vendored C libraries (Prism, Oniguruma, libyaml) build with the project.
 
 ```sh
 blood build --release -o target/release/rubocop-blood
+ruby script/build_ast.rb           # build the Ruby worker extension
 blood test --skip-tag integration   # unit tests
 blood test --tag integration        # runs target/release/rubocop-blood
 ```
+
+## Shared AST extension
+
+Platform gems include the shared AST extension. Forked workers use it
+automatically with a matching 64-bit CRuby ABI and the pinned versions of
+RuboCop (1.92.3), rubocop-ast (1.53.0), parser (3.3.14.0) and Prism (2.1.0).
+For a source build, use the Ruby that will run the workers and install its
+development headers. After building, check the extension with
+
+```sh
+ruby bench/shared_ast.rb
+RUBOCOP_BLOOD_STATS=1 target/release/rubocop-blood
+```
+
+The Ruby extension and its Blood decoder live together under
+`libexec/<platform>/<ruby-abi>/`. The count on stderr is per worker and
+includes repeat inspections after correction. The parity test compares
+the default workers with standalone Ruby workers.
+
+For each forked worker the runner opens one file in a private directory.
+The worker inherits a read-only descriptor and the helper unlinks the file.
+The runner sends the ordinary v8 request including source. Before sending,
+it may write a complete postorder translation of the current Prism tree
+to the shared file and publish the request sequence number last. Only one
+request is outstanding per worker. The extension checks the sequence,
+format and size before reading the mapping. No process follows pointers
+into another process. No cop results survive an inspection.
+
+`src/bridge/ast.blood` translates supported syntax into child values,
+source ranges and constructor calls. `ext/shared_ast/src/build.blood`
+decodes them using RuboCop's builder. `ext/shared_ast/shim.c` keeps the
+objects visible to Ruby's GC and catches Ruby exceptions before returning
+to Blood. Keep the slot numbers in sync with `ruby/shared_ast.rb` and
+change the format marker in both reader and writer when changing the layout.
+
+If the extension cannot load or a file cannot be translated in full,
+the worker uses its normal parser. This includes unsupported syntax,
+non-ASCII text, CRLF, diagnostics, and regexps requiring Ruby validation.
+Pass a directory to `ruby bench/shared_ast.rb` to compare additional files
+against separately parsed RuboCop trees. Only the temporary fixtures are
+autocorrected.
 
 ## Environment
 

@@ -106,6 +106,17 @@ module RuboCopBloodConfigHelper
   # What `Plugin.integrate_plugins` reads from the configuration it is given.
   TargetRubyOnly = Struct.new(:target_ruby_version)
 
+  def shared_ast?
+    return false unless RuboCop::Version::STRING == '1.92.3' &&
+                        RuboCop::AST::Version::STRING == '1.53.0' &&
+                        Parser::VERSION == '3.3.14.0' && Prism::VERSION == '2.1.0'
+
+    require_relative 'shared_ast'
+    true
+  rescue LoadError, StandardError
+    false
+  end
+
   def prepare_workers
     return {} unless RUBY_ENGINE == 'ruby' && Process.respond_to?(:fork) && Thread.list.one?
     return {} unless RuboCop::Version::STRING == ENV.fetch('RUBOCOP_BLOOD_RUBOCOP_VERSION', '1.92.3')
@@ -117,7 +128,8 @@ module RuboCopBloodConfigHelper
     @worker_dir = Dir.mktmpdir('rb-')
     path = File.join(@worker_dir, 'w')
     @listener = UNIXServer.new(path)
-    { 'socket' => path }
+    @trees = shared_ast? ? File.join(@worker_dir, 'ast-') : nil
+    { 'socket' => path, 'trees' => @trees }
   rescue SystemCallError, ArgumentError
     close_listener
     {}
@@ -131,6 +143,12 @@ module RuboCopBloodConfigHelper
     @worker_dir = @listener = nil
   end
 
+  def open_tree(index)
+    File.open("#{@trees}#{index}", 'rb')
+  rescue SystemCallError
+    nil
+  end
+
   # The runner connects all its sockets before asking us to fork. Never
   # block on accept, even if it couldn't open all the connections.
   def accept
@@ -142,11 +160,13 @@ module RuboCopBloodConfigHelper
   # ended.
   def fork_workers(count)
     children = {}
-    count.times do
+    count.times do |i|
       socket = accept
       status = accept
       break unless socket && status
 
+      # Open before the parent unlinks the private worker directory.
+      file = open_tree(i) if @trees
       pid = fork do
         [@listener, status, *children.values].each(&:close)
         PROTO_IN.close
@@ -154,12 +174,13 @@ module RuboCopBloodConfigHelper
         STDOUT.reopen(STDERR)
         $stdout = STDOUT
         $stderr = STDERR
-        RuboCopBloodWorker.run(socket.binmode, socket)
+        RuboCopBloodWorker.run(socket.binmode, socket, file && RuboCopBloodWorker::SharedAST.new(file))
       end
       children[pid] = status
     rescue SystemCallError
       break # The runner can start the remaining workers itself.
     ensure
+      file&.close
       socket&.close
       status&.close unless children.value?(status)
     end
