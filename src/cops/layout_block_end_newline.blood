@@ -75,7 +75,7 @@ priv fn Configured.check(cop: Configured, block: Block, file: rn.cops.FileContex
     let (line, column) = index.line_col(closing.start())
     let offense = rn.offense.Offense.new(COP_NAME, "Expression at ${line}, ${column + 1} should be on its own line.", closing.start(), closing.end())
     if overlaps_inner_heredoc_correction(block, source) { return .Some(move offense) }
-    if heredoc_after(block, source.raw) is .Some(at) { return .Some((move offense).corrected_with(move_past(at, code_end, closing.end(), file))) }
+    if heredoc_after(block) is .Some(at) { return .Some((move offense).corrected_with(move_past(at, code_end, closing.end(), file))) }
     let text = b"\n".to_vec()
     source.buffer_bytes(closing.end() - rest.len(), closing.end(), mut text)
     .Some((move offense).corrected_by([rn.offense.Edit.replace(code_end, closing.end(), move text)]))
@@ -125,66 +125,33 @@ priv fn overlaps_inner_heredoc_correction(block: Block, source: rn.source.Source
         let .Some(inner) = block_of(block.node.t.at(id)) else { continue }
         let end = inner.closing.start()
         if rn.cops.util.is_multiline(source.raw, std.num.min(end, close), std.num.max(end, close)) { continue }
-        if ends_mid_line(inner, source) && heredoc_after(inner, source.raw).is_some() { return true }
+        if ends_mid_line(inner, source) && heredoc_after(inner).is_some() { return true }
     }
     false
 }
 
 /// `heredoc_argument_after_block_end`: the end of the last heredoc of the call
 /// that is the block's body, if that comes after the block's own end.
-priv fn heredoc_after(block: Block, source: [u8]) -> Option<u64> {
+priv fn heredoc_after(block: Block) -> Option<u64> {
     let statements = block.body?.as_statements_node()?.body()
     if statements.len() != 1 { return .None }
-    let (begin, end) = last_heredoc_argument(statements.at(0), source)?
+    let (begin, end) = last_heredoc_argument(statements.at(0))?
     if begin > block.closing.start() { .Some(end) } else { .None }
 }
 
 /// `last_heredoc_argument`: the `heredoc_end` of the last `str` heredoc among
 /// a `send`'s arguments, or else its receiver's.
-priv fn last_heredoc_argument(node: prism.Node, source: [u8]) -> Option<(u64, u64)> {
+priv fn last_heredoc_argument(node: prism.Node) -> Option<(u64, u64)> {
     let call = node.as_call_node()?
     if rn.shapes.literal_block(call).is_some() { return .None }
     if call.arguments() is .Some(arguments) {
         let list = arguments.arguments()
         for i in 0..list.len() {
             let argument = list.at(list.len() - 1 - i)
-            if is_str_heredoc(argument, source) && rn.cops.layout_heredoc_indentation.heredoc.heredoc(argument) is .Some((_, closing)) {
-                return .Some(rn.cops.layout_heredoc_indentation.heredoc.terminator(closing))
-            }
+            if rn.cops.util.heredoc.is_str_heredoc(argument) && rn.cops.util.heredoc.heredoc(argument) is .Some(heredoc) { return .Some(heredoc.terminator()) }
         }
     }
-    last_heredoc_argument(call.receiver()?, source)
-}
-
-/// Whether a heredoc is a `str` to Parser: it has one line, counting those that
-/// a `\` joins as one, and no interpolation.
-priv fn is_str_heredoc(node: prism.Node, source: [u8]) -> bool {
-    let .Some((opening, closing)) = rn.cops.layout_heredoc_indentation.heredoc.heredoc(node) else { return false }
-    let begin = closing.start()
-    if node.as_string_node() is .Some(string) {
-        begin = string.content_loc().start()
-    } else if node.as_interpolated_string_node() is .Some(string) {
-        // Prism splits a `<<~` heredoc where lines are joined.
-        let parts = string.parts()
-        if parts.is_empty() || !parts.all({ part => part.kind() == .StringNode }) { return false }
-        begin = parts.at(0).location().start()
-    } else {
-        return false
-    }
-    let content = source[begin..closing.start()]
-    let escapes = std.bytes.find_byte(opening.as_slice(), 0, opening.as_slice().len(), '\'') == opening.as_slice().len()
-    line_count(content, escapes) == 1
-}
-
-priv fn line_count(content: [u8], escapes: bool) -> u64 {
-    let n = content.len()
-    let count: u64 = if n > 0 && content[n - 1] != '\n' { 1 } else { 0 }
-    let at = std.bytes.find_byte(content, 0, n, '\n')
-    while at < n {
-        if !escapes || !rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(content, at) { count += 1 }
-        at = std.bytes.find_byte(content, at + 1, n, '\n')
-    }
-    count
+    last_heredoc_argument(call.receiver()?)
 }
 
 /// Moves the code from `code_end` on, with the block's end, to a line after the
