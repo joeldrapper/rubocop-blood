@@ -1,0 +1,132 @@
+namespace rn.cops.style_operator_method_call
+
+/// (offense begin, corrected source) per offense, each corrected alone.
+priv fn run(src: str, it_lvar: bool) -> Vec<(u64, str)> needs { std.sys.Env, prism.C } {
+    run_engine(src, it_lvar, false)
+}
+
+priv fn run_engine(src: str, it_lvar: bool, whitequark: bool) -> Vec<(u64, str)> needs { std.sys.Env, prism.C } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let parse = prism.parse(source.raw, .Latest)
+    let buf = rn.cops.style_operator_method_call.parentheses_corrector.Buffer.new(source)
+    let (w, w_cx) = (Walker { it_lvar, whitequark, signs: Map.new(), ctx: Option<(u64, u64, Parent)>.None, offenses: [] }, WalkerCx { buf })
+    w.visit(w_cx, parse.node())
+    let out: Vec<(u64, str)> = []
+    for o in w.offenses {
+        assert o.message == MSG
+        let c = rs.opt.unwrap(o.corrector.clone())
+        out.push((o.begin, rs.opt.unwrap(rs.bytes.utf8(c.rewrite(source.raw)))))
+    }
+    move out
+}
+
+priv fn fixed(src: str) -> Vec<str> needs { std.sys.Env, prism.C } {
+    let out: Vec<str> = []
+    for o in run(src, false) { out.push(o.1.clone()) }
+    move out
+}
+
+/// The one offense of `src`, corrected.
+priv fn check(src: str, want: str) needs { std.sys.Env, prism.C } {
+    let got = fixed(src)
+    if got.len() != 1 || got[0] != want { rs.panic<()>("corrections of ${src}") }
+}
+
+test "corrects like upstream" {
+    provide { std.sys.Host, prism.C } {
+        check("foo.+ bar", "foo + bar")
+        check("foo.+(bar)", "foo + (bar)")
+        check("foo./ (bar)", "foo / (bar)")
+        check("foo.+bar", "foo + bar")
+        check("foo::+(bar)", "foo + (bar)")
+        check("baz * foo.+(bar)", "baz * (foo + bar)")
+        check("baz && foo.+(bar)", "baz && foo + (bar)")
+        check("a[x] = foo.+(y)", "a[x] = (foo + y)")
+        check("a[foo.+(x)] = 1", "a[(foo + x)] = 1")
+        check("bar foo.+ x", "bar foo + x")
+        check("qux(1, foo.+(\n  y\n), 2)", "qux(1, (foo + y), 2)")
+    }
+}
+
+test "spaced sign folds under whitequark" {
+    provide { std.sys.Host, prism.C } {
+        // `(send (int -1) :+ (int 2))` has no `send` parent.
+        let got = run_engine("- 1.+(2)", false, true)
+        assert got.len() == 1
+        assert got[0].1 == "- 1 + (2)"
+        let got = run_engine("x = - 1.+(2)", false, true)
+        assert got.len() == 1
+        assert got[0].1 == "x = - 1 + (2)"
+        assert fixed("- 1.+(2)").is_empty()
+    }
+}
+
+test "parenthesized argument quirk" {
+    provide { std.sys.Host, prism.C } {
+        // `children.first` of the argument decides.
+        check("foo.+(bar).baz", "(foo + bar).baz")
+        check("foo.+(Bar).baz", "(foo + Bar).baz")
+        check("foo.+(nil).baz", "(foo + nil).baz")
+        assert fixed("foo.+(1..).baz").is_empty()
+        check("foo.+(..1).baz", "(foo + ..1).baz")
+        check("a[foo.+(x)] += 1", "a[foo + (x)] += 1")
+        let cases: [str; 12] = [
+            "foo.+(@bar).baz",
+            "foo.+(::Bar).baz",
+            "foo.+(x.y).baz",
+            "foo.+(bar { }).baz",
+            "foo.+(@x).b += 1",
+            "a[foo.+(@x)] += 1",
+            "a.b = foo.+(@x)",
+            "foo.+(\"\").baz",
+            "foo.+(:a).baz",
+            "foo.+(:\"a\").baz",
+            "foo.+(:'\\\n').baz",
+            "foo.+(%s(\\\n)).baz",
+        ]
+        for src in cases {
+            if !fixed(src).is_empty() { rs.panic<()>("flagged: ${src}") }
+        }
+        let flagged: [str; 5] = [
+            "foo.+(:\"\").baz",
+            "foo.+(:'').baz",
+            "foo.+(%s()).baz",
+            "foo.+(:\"\\\n\").baz",
+            "foo.+(\"\\\n\").baz",
+        ]
+        for src in flagged {
+            if fixed(src).len() != 1 { rs.panic<()>("accepted: ${src}") }
+        }
+        // whitequark: `"\<newline>"` is `(str "")`.
+        assert run_engine("foo.+(\"\\\n\").baz", false, true).len() == 0
+        assert run_engine("foo.+(:\"\\\n\").baz", false, true).len() == 1
+        check("foo.+(@x)&.b", "(foo + @x)&.b")
+        let it = "[1].map { foo.+(it).bar }"
+        assert run(it, false).len() == 1
+        assert run(it, true).len() == 0
+    }
+}
+
+test "ignores other shapes" {
+    provide { std.sys.Host, prism.C } {
+        let cases: [str; 13] = [
+            "foo&.+(bar)",
+            "Foo.+(bar)",
+            "__ENCODING__.+(1)",
+            "foo.!(bar)",
+            "foo.+(a, b)",
+            "foo.+(a, &b)",
+            "foo.+(*a)",
+            "foo.+(&b)",
+            "foo.==(**a)",
+            "foo.==({**a})",
+            "pool.<<([1, 2]) { foo }",
+            "foo + bar",
+            "/(?<n>x)/ =~ foo",
+        ]
+        for src in cases {
+            if !fixed(src).is_empty() { rs.panic<()>("flagged: ${src}") }
+        }
+        check("foo.==(a: 1, **b)", "foo == (a: 1, **b)")
+    }
+}

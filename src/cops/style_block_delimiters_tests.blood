@@ -1,0 +1,107 @@
+namespace rn.cops.style_block_delimiters
+
+priv fn cfg(style: Style) -> Configured needs { rn.config.helper.Ruby, rn.config.context.Output, prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    Configured { style, allowed_methods: [("lambda"), ("proc"), ("it")], allowed_patterns: [], braces_required: [], procedural: [("benchmark"), ("tap")], functional: [("let"), ("let!"), ("subject"), ("watch")], braces_on_procedural_one_liners: false }
+}
+
+priv fn run(src: str, style: Style) -> Vec<(u64, str, Vec<(u64, u64, str)>)> needs { rn.config.helper.Ruby, rn.config.context.Output, prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let parse = prism.parse_latest(src)
+    let tmp = match (try std.test.TempDir.with_prefix("rubocop-native-test")) {
+        .Ok(t) => move t
+        .Err(_) => rs.panic("no temporary directory")
+    }
+    defer std.test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path().clone()
+    let opts = rn.config.context.ConfigOptions.new(dir.clone())
+    opts.home = .None
+    opts.xdg_config_home = .None
+    let store = rs.res.unwrap(rn.config.loader.ConfigStore.new(move opts))
+    let id = rs.res.unwrap(store.for_dir(dir))
+    let config = store.config(id)
+    let path = "${dir}/t.rb"
+    let source = rn.source.SourceFile.from_bytes(path.clone(), rs.text.bytes(src).to_vec())
+    let tokens = rn.tokens.Tokens.for_file(source, parse.node(), config)
+    let empty = rn.cops.mixins.variable_force.Tree.empty()
+    let file = rn.cops.FileContext { path, source, parse, config, token_list: tokens, force_tree: empty, comment_config: .None, ignore_disable_comments: false, autocorrect: false, stdin: false, parallel: false, registry: .None, force_cops: [] }
+    let comments = rn.directives.comments.comments(parse)
+    let v: Vec<(u64, str, Vec<(u64, u64, str)>)> = ({
+        let o1_: Vec<(u64, str, Vec<(u64, u64, str)>)> = []
+        for o in move check(file, rn.cops.nodes.NodeIndex.build(parse.node()), comments, cfg(style), false, false) {
+            let x0_ = ({
+                (o.begin, o.message, ({
+                    let o3_: Vec<(u64, u64, str)> = []
+                    for (b, e, t) in ({
+                        let o4_: Vec<(u64, u64, Vec<u8>)> = []
+                        if o.corrector is .Some(x7_) {
+                            for x5_ in x7_.as_replacements() { o4_.push(x5_.clone()) }
+                        }
+                        o4_
+                    }) {
+                        let x2_ = (b, e, rs.opt.unwrap(rs.bytes.utf8(t)))
+                        o3_.push(x2_)
+                    }
+                    o3_
+                }))
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    v.sort()
+    v
+}
+
+test "line count based" {
+    provide { rn.config.helper.Ruby.Live, rn.config.context.Output.Plain, prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("foo.map {|x|\n  x}.join # hi\n", Style.LineCountBased)
+        assert (r.len()) == 1
+        assert (r[0].2) == ([(0, 0, "# hi\n"), (8, 9, "do"), (9, 9, " "), (16, 16, " "), (16, 17, "end"), (22, 22, "\n"), (22, 23, ""), (23, 28, "")])
+        let r = run("bar do |x| x end\n", Style.LineCountBased)
+        assert (r[0].2) == ([(4, 6, "{"), (13, 16, "}")])
+    }
+}
+
+test "ignores blocks in unparenthesized arguments" {
+    provide { rn.config.helper.Ruby.Live, rn.config.context.Output.Plain, prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert (run("foo bar {\n  x\n}\n", Style.LineCountBased).is_empty())
+        assert (run("foo(bar {\n  x\n})\n", Style.LineCountBased).len()) == 1
+        // Inner blocks of a reported block are not reported.
+        assert (run("a {\n b do c end\n}\n", Style.LineCountBased).len()) == 1
+    }
+}
+
+test "begin wrap for rescue" {
+    provide { rn.config.helper.Ruby.Live, rn.config.context.Output.Plain, prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("baz do\n  a\nrescue\n  b\nend\n", Style.AlwaysBraces)
+        assert (r[0].2) == ([(4, 6, "{"), (9, 9, "begin\n"), (21, 21, "\nend"), (22, 25, "}")])
+    }
+}
+
+test "semantic" {
+    provide { rn.config.helper.Ruby.Live, rn.config.context.Output.Plain, prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert (run("x = foo do |a| a end\n", Style.Semantic).len()) == 1
+        assert (run("foo do |a| a end\n", Style.Semantic).is_empty())
+        assert (run("foo { |a| a }\nbar\n", Style.Semantic).len()) == 1
+        assert (run("def x\n  foo { |a| a }\nend\n", Style.Semantic).is_empty())
+        // `parent.children.last == node` is structural: a block equal to the
+        // last statement counts as the scope's return value.
+        assert (run("bar { y }\nbar do y end\n", Style.Semantic).is_empty())
+        assert (run("baz { |q| q }\nbaz { | q | q }\n", Style.Semantic).is_empty())
+        assert (run("v { (1) }\nv { 1 }\n", Style.Semantic).len()) == 1
+    }
+}
+
+test "braces for chaining" {
+    provide { rn.config.helper.Ruby.Live, rn.config.context.Output.Plain, prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert (run("foo do\n  x\nend.bar\n", Style.BracesForChaining)[0].1) == "Prefer `{...}` over `do...end` for multi-line chained blocks."
+        assert (run("foo {\n  x\n}.bar\n", Style.BracesForChaining).is_empty())
+    }
+}
+
+test "loop condition is not corrected" {
+    provide { rn.config.helper.Ruby.Live, rn.config.context.Output.Plain, prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("while foo {\n  x\n}\n  y\nend\n", Style.LineCountBased)
+        assert (r.len()) == 1
+        assert (r[0].2.is_empty())
+    }
+}

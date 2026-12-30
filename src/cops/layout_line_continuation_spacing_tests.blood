@@ -1,0 +1,159 @@
+namespace rn.cops.layout_line_continuation_spacing
+
+/// (line, 1-based column, length) per offense, and the source with every
+/// offense's first edit applied.
+priv fn run_with(src: [u8], style: str, ruby: str) -> (Vec<(u64, u64, u64)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let run_ = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: ${ruby}\n${COP_NAME}:\n  EnforcedStyle: ${style}\n", COP_NAME, src)
+    let offenses = run_.offenses.clone()
+    rs.seq.sort_by_key(mut offenses, { o => o.begin })
+    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+    let idx = source.line_index()
+    let summary: Vec<(u64, u64, u64)> = []
+    for o in offenses {
+        let (l, c) = idx.line_col(o.begin)
+        summary.push((l, c + 1, idx.char_len(o.begin, o.end)))
+    }
+    let out = src.to_vec()
+    let i = offenses.len()
+    while i > 0 {
+        i -= 1
+        rs.bytes.splice(mut out, offenses[i].edits[0].begin, offenses[i].edits[0].end, offenses[i].edits[0].replacement)
+    }
+    (move summary, move out)
+}
+
+priv fn run(src: [u8], style: str) -> (Vec<(u64, u64, u64)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    run_with(src, style, "3.4")
+}
+
+priv const BASIC: str = "a = 1 +\\\n  2\nb = 1 +  \\\n  2\nc = 1 + \\\n 2\nd = 1 +\t\\\n 2\ne = 1 + \t\\\n 2\n"
+
+test "space style" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, out) = run(std.bytes.of_str(BASIC), "space")
+        assert offs == ([(1, 8, 1), (3, 8, 3), (9, 8, 3)])
+        assert out.view_of() == b"a = 1 + \\\n  2\nb = 1 + \\\n  2\nc = 1 + \\\n 2\nd = 1 +\t\\\n 2\ne = 1 + \\\n 2\n"
+    }
+}
+
+test "no space style" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, out) = run(std.bytes.of_str(BASIC), "no_space")
+        assert offs == ([(3, 8, 3), (5, 8, 2), (7, 8, 2), (9, 8, 3)])
+        assert out.view_of() == b"a = 1 +\\\n  2\nb = 1 +\\\n  2\nc = 1 +\\\n 2\nd = 1 +\\\n 2\ne = 1 +\\\n 2\n"
+    }
+}
+
+test "crlf lines never match" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert (run(b"a = 1 +\\\r\n  2\r\n", "space").0.is_empty())
+        // An LF line in a CRLF file still does.
+        assert (run(b"a = 1\r\nb = 1 +  \\\n  2\r\n", "space").0) == ([(2, 8, 3)])
+    }
+}
+
+test "multibyte columns" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = "a = 'é' +\\\n  'ü'\nb = '日本' +   \\\n  2\n"
+        assert (run(std.bytes.of_str(src), "space").0) == ([(1, 10, 1), (3, 11, 4)])
+    }
+}
+
+test "literals and comments are ignored symbols are not" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"a = 'x  \\\ny'\nb = %w[a  \\\nb]\nc = /a  \\\nb/\n# c  \\\nd = :\"s  \\\nt\"\ne = $\\\n"
+        assert (run(src, "space").0) == ([(8, 8, 3)])
+    }
+}
+
+test "squiggly heredoc line that dedents to nothing" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Prism's translation drops the part, so the body starts at `tail»;
+        // the Parser gem's body starts at the first line. `foo» keeps line 2
+        // in the scan: a heredoc's last token is the `tNL» on its first line.
+        let src = b"c = <<~EOS\n\\\ntail\nEOS\nfoo\n"
+        assert (run(src, "space").0) == ([(2, 1, 1)])
+        assert (run_with(src, "space", "2.7").0.is_empty())
+    }
+}
+
+test "parser gem drops empty continuation parts but keeps their start" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `a»: no `str» after `#{x}»; `b»: the `str» holding `a» starts at the
+        // backslash, across `#{y}».
+        let src = b"a = /#{x}\\\n/\nb = /#{x}\\\n#{y}a/\n"
+        assert (run_with(src, "space", "2.7").0) == ([(1, 10, 1)])
+        assert (run(src, "space").0) == ([(1, 10, 1), (3, 10, 1)])
+    }
+}
+
+test "parser gem dedents squiggly xstr continuations" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `e»: the `str»s on lines 2 to 4 dedent (level 2) to nothing and are
+        // dropped; `g»: `"    \\\n"» splits into one field, so it is kept;
+        // `h»: `"\\\n  b\n"» keeps `b».
+        let src = b"e = <<~`SH`\n  #{x}\\\n#{y}\\\n\\\n  #{z}\nSH\ng = <<~`SH`\n  a\n    \\\n#{y}\nSH\nh = <<~`SH`\n  #{x}\\\n  b\nSH\nfoo\n"
+        assert (run_with(src, "space", "2.7").0) == ([(2, 7, 1), (3, 5, 1), (4, 1, 1)])
+        assert (run(src, "space").0) == ([(2, 7, 1), (3, 5, 1), (4, 1, 1), (13, 7, 1)])
+    }
+}
+
+priv fn xstr_source(esc: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("x = <<~`SH`\n  #{x}\\\n")
+    out.push_str(esc)
+    out.push_str("\\\n")
+    out.push_str(esc)
+    out.push_str("\\\n  #{z}\nSH\nfoo\n")
+    move out
+}
+
+test "parser gem dedents decoded escapes in squiggly xstr" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Each escape decodes to whitespace, so the middle `str» dedents to
+        // nothing and is dropped.
+        for esc in ["\\x20", "\\040", "\\s"] {
+            let src = xstr_source(esc)
+            let col: u64 = if esc == "\\s" { 3 } else { 5 }
+            let got = run_with(src, "space", "2.7").0
+            if got != ([(2, 7, 1), (3, col, 1), (4, col, 1)]) { rs.panic<()>("${esc} at 2.7: ${got.len()} offenses") }
+            if run(src, "space").0 != ([(2, 7, 1)]) { rs.panic<()>("${esc} at 3.4") }
+        }
+        // A tab, or a backslash ahead of the line break, keeps the `str».
+        for esc in ["\\x09", "\\u{20 9}", "\\x5c", "\\cI"] {
+            let src = xstr_source(esc)
+            if !run_with(src, "space", "2.7").0.is_empty() { rs.panic<()>("${esc} at 2.7") }
+            if run(src, "space").0 != ([(2, 7, 1)]) { rs.panic<()>("${esc} at 3.4") }
+        }
+    }
+}
+
+test "parser gem reads crlf continuations as lf" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // The Parser gem's buffer turns CRLF into LF, so the regexp holds only
+        // continuations and has no `str» child.
+        let src = b"/\\\r\n\\\n/\n"
+        assert (run_with(src, "space", "2.7").0) == ([(2, 1, 1)])
+        assert (run(src, "space").0) == ([(2, 1, 1)])
+    }
+}
+
+test "stops at the last token line" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"a = 1 +\\\n  2\n__END__\nfoo\\\n"
+        assert (run(src, "space").0) == ([(1, 8, 1)])
+    }
+}
+
+test "line continuation children split like prism translation" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let kids = line_continuation_children(b"a  b", b"a  \\\nb", 10, .Some(b"\""))
+        assert kids.len() == 1
+        assert rs.opt.unwrap(kids[0].value.clone()).view_of() == b"a  b"
+        assert (kids[0].begin, kids[0].end) == (10, 16)
+        let kids = line_continuation_children(b"", b"\\\n", 0, .Some(b"<<~EOS"))
+        assert (kids.is_empty())
+        assert escaped_newlines(b"a\\nb\\\\n") == 1
+        assert escaped_newlines(b"a\\n") == 0
+    }
+}

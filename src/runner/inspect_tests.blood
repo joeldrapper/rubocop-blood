@@ -1,0 +1,262 @@
+// The tests of `runner/inspect.rs`; the syntax doubts are in
+// `rn.runner.syntax`.
+namespace rn.runner.inspect
+
+test "finds an interpolated dash digit global" {
+    assert rn.runner.syntax.dash_digit_global(b"x = \"a#$-1b\"\n")
+    assert rn.runner.syntax.dash_digit_global(b"/#$-9/")
+    assert !rn.runner.syntax.dash_digit_global(b"x = \"a#$-wb\"\n")
+    assert !rn.runner.syntax.dash_digit_global(b"x = \"#$-\"")
+    assert !rn.runner.syntax.dash_digit_global(b"$-1")
+}
+
+test "finds an end marker after a line continuation" {
+    assert rn.runner.syntax.continued_end_marker(b"foo \\\n__END__\nx")
+    assert rn.runner.syntax.continued_end_marker(b"foo \\\r\n__END__\r\nx")
+    assert rn.runner.syntax.continued_end_marker(b"foo \\\n__END__")
+    assert !rn.runner.syntax.continued_end_marker(b"foo\n__END__\nx")
+    assert !rn.runner.syntax.continued_end_marker(b"foo \\\n__END__x\n")
+    assert !rn.runner.syntax.continued_end_marker(b"__END__\n")
+}
+
+test "finds a numbered parameter indexed after a space" {
+    assert rn.runner.syntax.spaced_numbered_param_index(b"[1].each { _1 [0] }")
+    assert rn.runner.syntax.spaced_numbered_param_index(b"x { _9\t[a] }")
+    assert rn.runner.syntax.spaced_numbered_param_index(b"x { _1\x0c[a] }")
+    assert rn.runner.syntax.spaced_numbered_param_index(b"x { _1 \\\n [a] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _1[0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { a_1 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _12 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { $_1 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _0 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _1 }\n[0]")
+}
+
+priv fn non_ascii(src: [u8]) -> bool needs { prism.C } {
+    let parse = prism.parse(src, .Latest)
+    rn.runner.syntax.non_ascii_constant(src, parse)
+}
+
+test "finds constants with a non ascii initial" {
+    provide { prism.C } {
+        let found: [str; 25] = [
+            "Ñame",
+            "A::Ñame",
+            "::Ñ",
+            "A::Ñ::B",
+            "Ñ::B",
+            "Ñ = 1",
+            "Ñ += 1",
+            "Ñ &&= 1",
+            "Ñ ||= 1",
+            "A::Ñ = 1",
+            "A::Ñ += 1",
+            "A::Ñ &&= 1",
+            "A::Ñ ||= 1",
+            "Ñ, a = 1",
+            "A::Ñ, a = 1",
+            "begin; rescue => Ñ; end",
+            "begin; rescue A::Ñ => e; end",
+            "class Ñ; end",
+            "class A < Ñ; end",
+            "module A::Ñ; end",
+            "case x; in Ñ then 1; end",
+            "case x; in Ñ(a) then 1; end",
+            "for Ñ in x; end",
+            "defined?(Ñ)",
+            "Ñ.new",
+        ]
+        for i in 0..found.len() {
+            if !non_ascii(found[i]) { rs.panic<()>("missed case ${i} of found") }
+        }
+        // Latin-1 upper-case N with tilde (0xD1).
+        assert non_ascii(b"# encoding: iso-8859-1\n\xd1 = 1\n")
+    }
+}
+
+test "ignores other non ascii names and text" {
+    provide { prism.C } {
+        let ignored: [str; 12] = [
+            "Name",
+            "A::Bñ",
+            "Añ = 1",
+            "é = 1; é",
+            "Ñ()",
+            "A::Ñ()",
+            "x.Ñ",
+            ":Ñ",
+            "x = 'Ñ'",
+            "# Ñ\nx",
+            "def Ñ; end",
+            "{ Ñ: 1 }",
+        ]
+        for i in 0..ignored.len() {
+            if non_ascii(ignored[i]) { rs.panic<()>("found case ${i} of ignored") }
+        }
+    }
+}
+
+priv fn ok(src: [u8]) -> bool needs { prism.C, rx.Cache } {
+    let parse = prism.parse(src, .Latest)
+    assert parse.errors().is_empty()
+    rn.runner.syntax.tree_doubt(parse, false).is_none()
+}
+
+test "doubts char type escapes as range ends" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let doubted1: Vec<Vec<u8>> = [
+            b"/[\\s-a]/".to_vec(),
+            b"/[\\d-a]/".to_vec(),
+            b"/[\\s-\\#]/".to_vec(),
+            b"/[\\d-\\h]/".to_vec(),
+            b"/[\\t-\\d]/".to_vec(),
+            b"/[)-\\d]/".to_vec(),
+            b"/[#-\\w]/".to_vec(),
+            b"/[aa-\\d]/".to_vec(),
+        ]
+        for i in 0..doubted1.len() {
+            if ok(doubted1[i]) { rs.panic<()>("doubted1 case ${i}") }
+        }
+        assert ok(b"/[a-z\\d]/")
+        let doubted2: Vec<Vec<u8>> = [
+            b"/[\\p{L}-a]/".to_vec(),
+            b"/[[:alpha:]-a]/".to_vec(),
+            b"/[a-[:alpha:]]/".to_vec(),
+            b"/[a&&\\w-b]/".to_vec(),
+        ]
+        for i in 0..doubted2.len() {
+            if ok(doubted2[i]) { rs.panic<()>("doubted2 case ${i}") }
+        }
+        // Onigmo takes these: a `-` ending the class or starting it, and
+        // character types outside a class.
+        let taken3: Vec<Vec<u8>> = [
+            b"/\\A\\d{4}-\\d{2}-\\d{2}\\z/".to_vec(),
+            b"/\\A[\\w-]+\\z/".to_vec(),
+            b"/[^\\d-]+/".to_vec(),
+            b"/^\\/?[-\\w]+\\/[-\\w\\/]+$/".to_vec(),
+            b"/[\\d-&&a]/".to_vec(),
+            b"/[\\w\\-.]/".to_vec(),
+            b"/[a\\-\\w]/".to_vec(),
+            b"/[\\p{Alnum}\\p{M}._-]/".to_vec(),
+        ]
+        for i in 0..taken3.len() {
+            if !ok(taken3[i]) { rs.panic<()>("taken3 case ${i}") }
+        }
+    }
+}
+
+test "knows long standing properties only" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let taken1: Vec<Vec<u8>> = [
+            b"/\\p{Alnum}/".to_vec(),
+            b"/\\P{L}/".to_vec(),
+            b"/\\p{^Han}/".to_vec(),
+            b"/\\p{lowercase_letter}/".to_vec(),
+            b"/\\p{Lowercase Letter}/".to_vec(),
+            b"/[\\p{Cc}\\p{Cf}\\p{Co}\\p{Cn}\\p{Z}]/".to_vec(),
+        ]
+        for i in 0..taken1.len() {
+            if !ok(taken1[i]) { rs.panic<()>("taken1 case ${i}") }
+        }
+        let doubted2: Vec<Vec<u8>> = [
+            b"/\\p{In Variation Selectors}/".to_vec(),
+            b"/\\pL/".to_vec(),
+            b"/\\p{ L }/".to_vec(),
+            b"/\\p{Adlam}/".to_vec(),
+            b"/\\p{L/".to_vec(),
+        ]
+        for i in 0..doubted2.len() {
+            if ok(doubted2[i]) { rs.panic<()>("doubted2 case ${i}") }
+        }
+    }
+}
+
+test "takes fixed length lookbehinds" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let taken1: Vec<Vec<u8>> = [
+            b"/(?<=\\.org)/".to_vec(),
+            b"/:(?<!::)([a-zA-Z]\\w*)/".to_vec(),
+            b"/(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z\\d])(?=[A-Z])/".to_vec(),
+            b"/(?<![^\\\\]\\\\)\\\\\"/".to_vec(),
+            b"/(?<=active|action)/".to_vec(),
+            b"/(?<![^\\p{Space}\\p{P}\\p{S}])@(\\w[\\w.-]{0,58}[^\\W_]|\\w)/".to_vec(),
+            b"/(?<=^)a/".to_vec(),
+            b"/(?<=\\A)a/".to_vec(),
+            b"/(?<=a # c\n)/x".to_vec(),
+            b"/\n  (?<!\\[)      # not inside a link\n  (\\d+)\n  (?=\\s(?<!\\[)11\\.\\d+\\s+[A-Z\\[]|\\z)\n/x".to_vec(),
+            b"/(?:\\boops!\\s*)?\\bpage\\s+not\\s+found\\b|(?<![\\w.\\/(-])(?:404(?:\\s+error)?|error\\s+404)(?![\\w.\\/)-])/i".to_vec(),
+            b"/(?:\\A|[_-]|(?<=[a-z]))(?i:i?tin|ein)(?=[A-Z_-]|\\z)/".to_vec(),
+        ]
+        for i in 0..taken1.len() {
+            if !ok(taken1[i]) { rs.panic<()>("taken1 case ${i}") }
+        }
+        let doubted2: Vec<Vec<u8>> = [
+            b"/(?<=a*)b/".to_vec(),
+            b"/(?<=ab?)/".to_vec(),
+            b"/(?<=a{2})/".to_vec(),
+            b"/(?<=\\z)/".to_vec(),
+            b"/(?<=\\Z)/".to_vec(),
+            b"/(?<=\\X)/".to_vec(),
+            b"/(?<=\\R)/".to_vec(),
+            b"/(?<=(a))/".to_vec(),
+            b"/(?<=\\1)(a)/".to_vec(),
+            b"/(?<=\\p{In Variation Selectors})/".to_vec(),
+            b"/(?<=\xc3\xa9)/".to_vec(),
+            b"/(?<=[\xc3\xa9])/".to_vec(),
+            b"/(?<=a # )\n b*)/x".to_vec(),
+            b"/(?-x:(?<=#)a)/x".to_vec(),
+            b"/(?x)(?<=#)\na*)b/".to_vec(),
+            b"/(?mx:(?<=#)\na*))b/".to_vec(),
+        ]
+        for i in 0..doubted2.len() {
+            if ok(doubted2[i]) { rs.panic<()>("doubted2 case ${i}") }
+        }
+    }
+}
+
+test "doubts symbols that are not utf8" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        assert !ok(b"%I[\\xe9]")
+        assert !ok(b"%I[a \\xe9 b]")
+        assert ok(b"%I[\\xc3\\xa9]")
+        assert ok(b"%i[\\xe9]")
+        assert ok(b"%s(\\xe9)")
+        assert ok(b"x = 1; :\"#{x}\\xe9\"")
+        assert ok(b"\"\\xe9\"")
+    }
+}
+
+test "names and extensions from the default include" {
+    provide { std.sys.Host } {
+        let files = RubyFiles.core()
+        let ruby: [str; 8] = [
+            "a.rb",
+            "x/.irbrc",
+            ".pryrc",
+            "Gemfile",
+            "Rakefile",
+            "config.ru",
+            "lib/tasks/a.rake",
+            "a.gemspec",
+        ]
+        for f in ruby { if !files.include(f) { rs.panic<()>("not Ruby: ${f}") } }
+        let other: [str; 5] = [
+            "README.md",
+            "a.erb",
+            "bin/rails",
+            ".rb",
+            "Gemfile.lock",
+        ]
+        for f in other { if files.include(f) { rs.panic<()>("Ruby: ${f}") } }
+    }
+}
+
+test "migrations up to the schema version are migrated" {
+    let version = b"20240101000000"
+    assert migrated_by(b"20230101000000_create_a.rb", version)
+    assert migrated_by(b"20240101000000_create_a.rb", version)
+    assert !migrated_by(b"20240101000001_create_a.rb", version)
+    assert !migrated_by(b"2023_create_a.rb", version)
+    assert migrated_by(b"v2_202301010000009.rb", version)
+    assert !migrated_by(b"20230101000000_create_a.rb", b"")
+}

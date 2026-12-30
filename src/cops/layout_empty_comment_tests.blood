@@ -1,0 +1,165 @@
+namespace rn.cops.layout_empty_comment
+
+priv const NO_BORDER: str = "  AllowBorderComment: false\n"
+priv const NO_MARGIN: str = "  AllowMarginComment: false\n"
+priv const NEITHER: str = "  AllowBorderComment: false\n  AllowMarginComment: false\n"
+
+/// (line, 1-based column, length) per offense, and the source with every
+/// offense's edits applied.
+priv fn run(src: [u8], options: str) -> (Vec<(u64, u64, u64)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let run_ = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\nLayout/EmptyComment:\n  Enabled: true\n${options}", COP_NAME, src)
+    let offenses = run_.offenses.clone()
+    rs.seq.sort_by_key(mut offenses, { o => o.begin })
+    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+    let idx = source.line_index()
+    let summary: Vec<(u64, u64, u64)> = []
+    for o in offenses {
+        assert o.message == MSG
+        assert o.correctable
+        let (l, c) = idx.line_col(o.begin)
+        summary.push((l, c + 1, idx.char_len(o.begin, o.end)))
+    }
+    (move summary, corrected(src, offenses))
+}
+
+/// `src» with every offense's correction applied, last edit first.
+priv fn corrected(src: [u8], offenses: [rn.offense.Offense]) -> Vec<u8> {
+    let edits: Vec<(u64, u64, Vec<u8>)> = []
+    for o in offenses {
+        if o.corrector is .Some(c) {
+            for e in c.as_replacements() { edits.push((e.0, e.1, e.2.clone())) }
+        } else {
+            for e in o.edits { edits.push((e.begin, e.end, e.replacement.clone())) }
+        }
+    }
+    rs.seq.sort_by_key(mut edits, { e => e.0 })
+    let out = src.to_vec()
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        rs.bytes.splice(mut out, edits[i].0, edits[i].1, edits[i].2)
+    }
+    move out
+}
+
+test "margin comments are chunked" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = std.bytes.of_str("#\n# Description\n#\nclass Foo\nend\n\n#\n#\nclass Bar\nend\n")
+        let (offenses, out) = run(src, "")
+        assert offenses == ([(7, 1, 1), (8, 1, 1)])
+        assert out.view_of() == b"#\n# Description\n#\nclass Foo\nend\n\nclass Bar\nend\n"
+        let (offenses, _) = run(src, NO_MARGIN)
+        assert offenses == ([(1, 1, 1), (3, 1, 1), (7, 1, 1), (8, 1, 1)])
+    }
+}
+
+test "border comments" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"def foo\nend\n\n#################\n\n# ##\n#\n"
+        // `# ##» above `#» at the same column: one chunk, not empty.
+        let (offenses, _) = run(src, "")
+        assert (offenses.is_empty())
+        let (offenses, out) = run(src, NO_BORDER)
+        assert offenses == ([(4, 1, 17)])
+        assert out.view_of() == b"def foo\nend\n\n\n# ##\n#\n"
+        let (offenses, out) = run(src, NEITHER)
+        assert offenses == ([(4, 1, 17), (7, 1, 1)])
+        assert out.view_of() == b"def foo\nend\n\n\n# ##\n"
+        // `###» above `##» at the same column: one chunk, both reported.
+        let (offenses, _) = run(b"###\n##\n#x\n", NEITHER)
+        assert offenses == ([(1, 1, 3), (2, 1, 2)])
+    }
+}
+
+test "trailing whitespace and inline comments" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"foo #\nbar  #\t \n  #   \nx = 1 ###\n"
+        let (offenses, out) = run(src, "")
+        // `foo #», `bar  #» start at different columns: separate chunks.
+        assert offenses == ([(1, 5, 1), (2, 6, 3), (3, 3, 4)])
+        assert out.view_of() == b"foo\nbar\nx = 1 ###\n"
+        let (offenses, out) = run(src, NO_BORDER)
+        assert offenses.len() == 4
+        assert out.view_of() == b"foo\nbar\nx = 1\n"
+    }
+}
+
+test "inline comments chunk by column" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"a #\nb  #\nc #\n"
+        let (offenses, _) = run(src, "")
+        assert offenses == ([(1, 3, 1), (2, 4, 1), (3, 3, 1)])
+        // An empty inline comment above a non-empty one at its column is kept.
+        let (offenses, _) = run(b"ab #\ncd # text\n", "")
+        assert (offenses.is_empty())
+        let (offenses, _) = run(b"ab #\ncd # text\n", NO_MARGIN)
+        assert offenses == ([(1, 4, 1)])
+    }
+}
+
+test "begin blocks join the chunk above" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"#\n=begin\n#\n=end\n#\n=begin\nx\n=end\n\n#\n"
+        let (offenses, out) = run(src, "")
+        assert offenses == ([(10, 1, 1)])
+        assert out.view_of() == b"#\n=begin\n#\n=end\n#\n=begin\nx\n=end\n\n"
+        let (offenses, _) = run(src, NO_MARGIN)
+        assert offenses == ([(1, 1, 1), (5, 1, 1), (10, 1, 1)])
+    }
+}
+
+test "heredocs and strings" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"x = <<~EOS #\n  #\nEOS\ny = \"\n#\n\"\ns = \"#{ # \n1 }\"\n"
+        let (offenses, out) = run(src, "")
+        assert offenses == ([(1, 12, 1), (7, 9, 2)])
+        // A comment after a heredoc opener is inline: the opener line stays.
+        assert out.view_of() == b"x = <<~EOS\n  #\nEOS\ny = \"\n#\n\"\ns = \"#{\n1 }\"\n"
+    }
+}
+
+test "multibyte columns" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = std.bytes.of_str("# é\n#\nx = \"é\" #\n  #\ny = :ü   #\n")
+        let (offenses, out) = run(src, "")
+        assert offenses == ([(3, 9, 1), (4, 3, 1), (5, 10, 1)])
+        assert out.view_of() == std.bytes.of_str("# é\n#\nx = \"é\"\ny = :ü\n")
+    }
+}
+
+test "bom is a column and not blank" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(b"\xef\xbb\xbf#\n#\nfoo\n", "")
+        assert offenses == ([(1, 2, 1), (2, 1, 1)])
+        assert out.view_of() == b"\xef\xbb\xbf\nfoo\n"
+    }
+}
+
+test "crlf" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"#\r\n# Desc\r\n#\r\n\r\n#\r\nfoo #\r\n#\r\r\nx\r\n#\r"
+        let (offenses, out) = run(src, "")
+        assert offenses == ([(5, 1, 1), (6, 5, 1), (7, 1, 2), (9, 1, 2)])
+        // `chomp» hides the lone CR before a CRLF, so its line break stays.
+        assert out.view_of() == b"#\r\n# Desc\r\n#\r\n\r\nfoo\r\n\r\nx\r\n"
+    }
+}
+
+test "whitespace and nul are stripped" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"#\x00\n#\x0b\n\x0c#\nx\n\t#\n"
+        let (offenses, out) = run(src, "")
+        assert offenses == ([(1, 1, 2), (2, 1, 2), (3, 2, 1), (5, 2, 1)])
+        assert out.view_of() == b"x\n"
+    }
+}
+
+test "end of file" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(b"x = 1\n#", "")
+        assert offenses == ([(2, 1, 1)])
+        assert out.view_of() == b"x = 1\n"
+        let (offenses, _) = run(b"x = 1\n#\n__END__\n#\n", "")
+        assert offenses == ([(2, 1, 1)])
+    }
+}

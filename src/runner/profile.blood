@@ -1,0 +1,127 @@
+/// `RUBOCOP_NATIVE_STATS=cops`: where native time goes. Each native cop's
+/// `investigate` and each file's Prism parses are timed and summed over the
+/// run; the costliest are printed on stderr after the run's usual stats.
+/// The data cops share (tokens, the `VariableForce` tree) has its own entries.
+/// `RUBOCOP_NATIVE_STATS_TOP=N` prints the N costliest entries (default 40).
+///
+/// Every worker fills a [Profile] of its own, merged when the run ends.
+namespace rn.runner.profile
+
+/// The entry timing each file's whole inspection.
+pub const FILE_TOTAL: str = "(file total)"
+
+/// What `RUBOCOP_NATIVE_STATS` asks for.
+@derive(Copy, Eq)
+pub enum Mode {
+    Off
+    /// `1`: the run's stats.
+    Stats
+    /// `cops`: those and the time of every cop.
+    Cops
+}
+
+pub fn Mode.from_env() -> Mode needs { std.sys.Env } {
+    match std.sys.Env.var("RUBOCOP_NATIVE_STATS") ?? "" {
+        "1" => .Stats
+        "cops" => .Cops
+        _ => .Off
+    }
+}
+
+@derive(Copy)
+struct Entry { ns: u64, calls: u64 }
+
+pub struct Profile {
+    mode: Mode
+    table: Map<str, Entry> = Map.new()
+    /// The files each cop was sent to the Ruby bridge for, by cop and reason
+    /// (a line each): a set, so a file inspected again after a correction
+    /// counts once.
+    bridged: Map<str, Set<str>> = Map.new()
+}
+
+pub fn Profile.new(mode: Mode) -> Profile { Profile { mode } }
+
+/// Whether per-cop timing is on.
+pub fn Profile.enabled(self_: Profile) -> bool { self_.mode == .Cops }
+
+/// Whether `RUBOCOP_NATIVE_STATS` is on (`1` or `cops`).
+pub fn Profile.stats_on(self_: Profile) -> bool { self_.mode != .Off }
+
+/// The time now, for [Profile.charge]; 0 without per-cop timing.
+pub fn Profile.start(self_: Profile) -> u64 needs { std.sys.Clock } { if self_.enabled() { std.sys.Clock.now() } else { 0 } }
+
+/// Charges the time since `start` to `name` when timing is on.
+pub fn Profile.charge(mut self_: Profile, name: str, start: u64) needs { std.sys.Clock } {
+    if !self_.enabled() { return }
+    self_.add(name, rs.num.saturating_sub(std.sys.Clock.now(), start), 1)
+}
+
+priv fn Profile.add(mut self_: Profile, name: str, ns: u64, calls: u64) {
+    let e = self_.table.get_cloned(name) ?? Entry { ns: 0, calls: 0 }
+    self_.table.insert(name.clone(), Entry { ns: e.ns + ns, calls: e.calls + calls })
+}
+
+/// Records that `path` was sent to the bridge for `cop`, and why.
+pub fn Profile.note_bridged(mut self_: Profile, path: str, cop: str, why: str) {
+    let key = "${cop}\n${why}"
+    let files = self_.bridged.get_cloned(key) ?? Set.new()
+    let _ = files.insert(path.clone())
+    self_.bridged.insert(key, move files)
+}
+
+/// Adds what another worker recorded.
+pub fn Profile.merge(mut self_: Profile, other: Profile) {
+    for (name, e) in other.table.entries() { self_.add(name, e.ns, e.calls) }
+    for (key, files) in other.bridged.entries() {
+        let all = self_.bridged.get_cloned(key) ?? Set.new()
+        for f in files.items_view() { let _ = all.insert(f.clone()) }
+        self_.bridged.insert(key.clone(), move all)
+    }
+}
+
+/// `v` (not negative) with `places` decimals, as `{:.N}` prints it.
+pub fn fixed(v: f64, places: u64) -> str { std.text.fmt_f64_fixed(v, places) }
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1000000000.0 }
+
+/// Prints the `top` costliest entries and the total.
+pub fn Profile.print(self_: Profile, top: u64) needs { std.sys.Stdio } {
+    if !self_.enabled() { return }
+    // `(file total)` contains every other entry (and, in a mixed run, the
+    // file's bridge round trips), so it is shown apart from the total.
+    if self_.table.get_cloned(FILE_TOTAL) is .Some(e) {
+        std.sys.Stdio.eprintln("rubocop-native stats: ${FILE_TOTAL} ${fixed(seconds(e.ns), 3)}s over ${e.calls} files (thread time, summed; includes bridge calls)")
+    }
+    let rows: Vec<(str, u64, u64)> = []
+    for (name, e) in self_.table.entries() {
+        if name != FILE_TOTAL { rows.push((name.clone(), e.ns, e.calls)) }
+    }
+    rs.seq.sort_by(mut rows, { a, b => b.1.cmp(a.1) })
+    let total: u64 = 0
+    for r in rows { total += r.1 }
+    std.sys.Stdio.eprintln("rubocop-native stats: native time ${fixed(seconds(total), 3)}s over ${rows.len()} entries (thread time, summed)")
+    for r in rows[..std.num.min(top, rows.len())] {
+        let share = 100.0 * seconds(r.1) / std.num.max(seconds(total), 0.000000001)
+        std.sys.Stdio.eprintln("  ${rs.pad_start(fixed(seconds(r.1), 3), 8, " ")}s ${rs.pad_start(fixed(share, 1), 5, " ")}% ${rs.pad_start("${r.2}", 7, " ")} calls  ${r.0}")
+    }
+}
+
+/// The `RUBOCOP_NATIVE_STATS` line naming the cops that ran in the bridge
+/// and why, most files first.
+pub fn Profile.print_bridged(self_: Profile) needs { std.sys.Stdio } {
+    if self_.bridged.is_empty() {
+        std.sys.Stdio.eprintln("rubocop-native stats: bridged cops: none, every cop ran natively")
+        return
+    }
+    let rows: Vec<(str, u64)> = []
+    for (key, files) in self_.bridged.entries() { rows.push((key.clone(), files.len())) }
+    rs.seq.sort_by(mut rows, { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } })
+    let shown: u64 = 20
+    let list: Vec<str> = []
+    for r in rows[..std.num.min(shown, rows.len())] {
+        if rs.text.split_once(r.0, "\n") is .Some((cop, why)) { list.push("${cop} on ${r.1} files (${why})") }
+    }
+    let more = if rows.len() > shown { "; and ${rows.len() - shown} more" } else { "" }
+    std.sys.Stdio.eprintln("rubocop-native stats: bridged cops: ${rs.seq.join(list, "; ")}${more}")
+}

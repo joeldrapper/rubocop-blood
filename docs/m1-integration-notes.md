@@ -1,7 +1,7 @@
 # Milestone 1 integration notes
 
 What each module's author said the runner must do. The module APIs are in
-their `mod.rs` doc comments; this page is the glue.
+their `mod.blood` doc comments; this page is the glue.
 
 ## cli (`src/cli/`)
 
@@ -12,11 +12,11 @@ their `mod.rs` doc comments; this page is the glue.
 - Exiting commands (`-v`, `-V`, `--show-cops`, …) run only after loading the config for the working directory (a broken config makes `-v` fail too). `--debug`/`--display-time` then print "Finished in …".
 - `.rubocop` is read from the working directory only.
 - Exit status: `cli::status::{minimum_severity_to_fail, considered_failure, offense_displayed, file_passed, run_status}`. `--format` doesn't affect status; `--display-only-*` filters do; `--max-offenses-per-cop` doesn't.
-- `-V` needs Ruby-side versions (parser, prism, rubocop-ast, Ruby): TODO in `version.rs`.
+- `-V` needs Ruby-side versions (parser, prism, rubocop-ast, Ruby): TODO in `version.blood`.
 - "Unrecognized cop or department" and `--only`/`--except` qualification happen in the runner (need the registry).
 - `--plugin`/`-r` are recorded in order, to pass to `ConfigStore::with_cli_loads`.
 
-## config + discovery (`src/config/`, `src/discovery.rs`)
+## config + discovery (`src/config/`, `src/discovery.blood`)
 
 - `ConfigStore::with_cli_loads(ConfigOptions::new(cwd) + flags, &loads)`; `for_file`/`for_dir`/`for_path`/`for_pwd`; `Config::bridge_document()` is what `ruby/worker.rb` registers. `ConfigStore`/`Config` are `Send + Sync`.
 - `discovery::find_target_files(&store, &paths, &DiscoveryOptions)` equals `rubocop -L` exactly (order included) on the whole corpus.
@@ -33,7 +33,7 @@ their `mod.rs` doc comments; this page is the glue.
 - `cc.warnings()` print as `"<smart path>: Warning: …"`.
 - Bridge workers may print their own "no department given" warnings: avoid duplicates.
 
-## source + formatter (`src/source.rs`, `src/formatter/`)
+## source + formatter (`src/source.blood`, `src/formatter/`)
 
 - `FormatterSet::from_specs(&[(key, Option<path>)], &opts, StdStream::stdout() or ::stderr() for --stderr)`; default `[("progress", None)]`; a lone `-o` applies to it. Send other stdout writes through a clone of the same `StdStream`. `close()` at the end.
 - `FormatterOptions`: `global_color = global_color(cli_color)`, `color`, `safe_autocorrect` (-a), `display_style_guide` (-S), `metadata` (JSON ruby_* fields), `minimum_severity_to_fail`, `cop_autocorrect` (from the *default* config, as upstream's offenses formatter), `pwd`.
@@ -41,8 +41,8 @@ their `mod.rs` doc comments; this page is the glue.
 - Messages must arrive annotated (cop name prefix; omitted when the last `--format` is json unless `-D`).
 - Mark global offenses (Lint/Syntax for encoding errors) `global: true`; `SourceFile::encoding_error()` gives the text (capitalise, add a period).
 
-## bridge (`src/bridge/pool.rs`)
+## bridge (`src/bridge/pool.blood`)
 
 - `Pool::new(PoolOptions{max_workers, cwd, timeout})`, `prewarm(n)`, `inspect(path, src, &ConfigDoc{id, bytes}, &CopSet{id, names}) -> FileResult {offenses: Vec<BridgeOffense>, diagnostics, failure, unknown_cops}`, `shutdown()`, `stats`.
 - Workers run cops with `ignore_disable_comments`, filter by per-cop Include/Exclude and target Ruby/Rails version themselves (CopSet#cops_for), and return every offense with byte ranges and edits.
-- `Lint/RedundantCopDisableDirective` must not be sent to the bridge (Rust runs it).
+- `Lint/RedundantCopDisableDirective` must not be sent to the bridge (the native program runs it).

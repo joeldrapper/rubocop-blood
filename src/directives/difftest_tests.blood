@@ -1,0 +1,388 @@
+// Differential check against upstream's directive state.
+//
+// `DIRECTIVES_DIFF=<file.jsonl> blood test -k 'directives differential' --show-output`
+// where the JSON lines come from `difftest/dump.rb` (`ruby dump.rb LIST OUT.jsonl`,
+// `TARGET=3.4` for Prism's translation layer, `MODE=bounds` for comments
+// and statement scopes only), which runs RuboCop 1.92.3's
+// `ProcessedSource#comment_config`, all default cops (with disable
+// comments ignored) and `Lint/RedundantCopDisableDirective` on each file,
+// with the default configuration. Each record: `path`, `comments`
+// (`[line, col, text]`), `comment_only` (lines), `bounds` (`[line, begin,
+// end]` for `statement_scope_after(line - 1)`), and in full mode `ranges`,
+// `detached`, `opt_in`, `extra`, `raw` offenses (`[cop, line, col,
+// last_line, last_col, disabled]`), `redundant` (`[message, line, col,
+// last_line, last_col, status]`) and `corrected` (source after the pass's
+// corrections). Without `DIRECTIVES_DIFF` the test does nothing.
+//
+// Inputs used so far: the `<<~RUBY` sources of upstream's
+// comment_config_spec.rb, directive_comment_spec.rb and
+// redundant_cop_disable_directive_spec.rb (`difftest/extract.rb`), the
+// corpus files containing `rubocop:`, random corpus files (`MODE=bounds`),
+// and `difftest/fixtures/` (CRLF, BOM, multibyte, next-statement
+// directives, quirks). `difftest/gen_cops.rb` regenerates
+// `cops_1_92_3.blood`.
+
+namespace rn.directives
+
+/// An environment variable's value, if it is set.
+fn difftest_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(v) => .Some(std.text.from_utf8_lossy(v))
+        .None => .None
+    }
+}
+
+fn difftest_line_starts(src: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..src.len() {
+        if src[i] == '\n' { out.push(i + 1) }
+    }
+    move out
+}
+
+/// Byte offset of a Parser (1-based line, character column) position.
+fn byte_of(src: [u8], line_starts: [u64], line: i64, col: i64) -> u64 {
+    let pos = line_starts[(line - 1).to_u64()]
+    let n: i64 = 0
+    while n < col && pos < src.len() {
+        if src[pos] == '\r' && pos + 1 < src.len() && src[pos + 1] == '\n' {
+            pos += 1
+            continue
+        }
+        let b = src[pos]
+        let ch_len: u64 = if b < 0x80 { 1 } else if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+        pos += ch_len
+        n += 1
+    }
+    pos
+}
+
+/// Characters of `src[from..to]` in Parser's CRLF-normalized buffer.
+fn difftest_chars(src: [u8], from: u64, to: u64) -> i64 {
+    let chars: i64 = 0
+    for i in from..to {
+        if (src[i] & 0xC0) != 0x80 { chars += 1 }
+        if src[i] == '\r' && i + 1 < to && src[i + 1] == '\n' { chars -= 1 }
+    }
+    chars
+}
+
+priv fn line_col(src: [u8], line_starts: [u64], byte: u64) -> (i64, i64) {
+    let line: u64 = 0
+    let hi = line_starts.len()
+    while hi - line > 1 {
+        let mid = (line + hi) / 2
+        if line_starts[mid] <= byte { line = mid } else { hi = mid }
+    }
+    (line.to_i64() + 1, difftest_chars(src, line_starts[line], byte))
+}
+
+priv fn number(v: std.json.Value) -> i64 { v.as_i64() ?? 0 }
+
+priv fn infinite(v: std.json.Value) -> i64 {
+    match v.as_str() {
+        .Some(s) if s == "inf" => rn.directives.comment_config.POS_INF
+        .Some(s) if s == "-inf" => rn.directives.comment_config.NEG_INF
+        _ => number(v)
+    }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned()
+        .None => .Null
+    }
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned()
+        .None => .Null
+    }
+}
+
+priv fn string(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+priv fn quoted(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+priv fn list_text(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    move out
+}
+
+/// The elements of an array (none for anything else), each as JSON text.
+priv fn element_texts(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_array() {
+        for i in 0..v.len() { out.push(at(v, i).encode()) }
+    }
+    move out
+}
+
+priv fn normalized(b: [u8]) -> str { std.text.from_utf8_lossy(b).replace("\r\n", "\n") }
+
+priv fn apply_edits(src: [u8], edits: [rn.offense.Edit]) -> Vec<u8> {
+    // (begin, end, index), so the order is by range.
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..edits.len() { order.push((edits[i].begin, edits[i].end, i)) }
+    let n = order.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && (order[j].0 < order[j - 1].0 || (order[j].0 == order[j - 1].0 && order[j].1 < order[j - 1].1)) {
+            let a = order[j - 1]
+            order[j - 1] = order[j]
+            order[j] = a
+            j -= 1
+        }
+    }
+    // Merge overlapping deletions (TreeRewriter accepts crossing deletions).
+    let merged: Vec<(u64, u64, u64)> = []
+    for e in order {
+        let m = merged.len()
+        if m > 0 && e.0 < merged[m - 1].1 && edits[e.2].replacement.is_empty() && edits[merged[m - 1].2].replacement.is_empty() {
+            merged[m - 1].1 = std.num.max(merged[m - 1].1, e.1)
+            continue
+        }
+        merged.push(e)
+    }
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    for e in merged {
+        rs.bytes.extend(mut out, src[done..e.0])
+        rs.bytes.extend(mut out, edits[e.2].replacement)
+        done = e.1
+    }
+    rs.bytes.extend(mut out, src[done..])
+    move out
+}
+
+/// Per kind of check: how many were made and how many differed.
+priv struct Stats {
+    names: Vec<str>
+    checked: Vec<u64>
+    bad: Vec<u64>
+}
+
+priv fn Stats.check(mut self_: Stats, what: str, ok: bool, path: str, detail: str) needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < self_.names.len() && self_.names[i] != what { i += 1 }
+    if i == self_.names.len() {
+        self_.names.push(what.clone())
+        self_.checked.push(0)
+        self_.bad.push(0)
+    }
+    self_.checked[i] += 1
+    if !ok {
+        self_.bad[i] += 1
+        if self_.bad[i] <= 8 { std.sys.Stdio.eprintln("MISMATCH ${what} ${path}: ${detail}") }
+    }
+}
+
+priv fn difftest_record(rec: std.json.Value, reg: rn.directives.registry.CopIndex, cfg: rn.directives.registry.StaticConfig, mut stats: Stats) needs { prism.C, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = string(member(rec, "path"))
+    if rec.get_view("error") is .Some(err) {
+        std.sys.Stdio.eprintln("upstream error ${path}: ${err.encode()}")
+        return
+    }
+    let valid = member(rec, "valid").as_bool() ?? true
+    if !valid {
+        // Only `Lint/Syntax` reports on such files, and the Parser gem's
+        // comment list is cut short where it gave up.
+        stats.check("skipped (syntax error)", true, path, "")
+        return
+    }
+    let src = std.sys.Fs.read(path)?
+    let line_starts = difftest_line_starts(src)
+    let parse = prism.parse(src, prism.Version.Latest)
+    let cmts = rn.directives.comments.comments(parse)
+
+    // Comments.
+    let mine: Vec<str> = []
+    for c in cmts {
+        let (l, col) = line_col(src, line_starts, c.begin)
+        mine.push("[${l},${col},${quoted(normalized(c.text(src)))}]")
+    }
+    let theirs = element_texts(member(rec, "comments"))
+    stats.check("comments", list_text(mine) == list_text(theirs), path, "${mine.len()} vs ${theirs.len()}")
+
+    let cc = match move rn.directives.comment_config.CommentConfig.new(src, parse, cmts, path, reg, cfg) {
+        .Ok(cc) => move cc
+        .Err(e) => {
+            stats.check("build", false, path, e.message)
+            return
+        }
+    }
+
+    // Comment-only lines that matter: comment lines, and lines after a
+    // comment-only line.
+    let only: Set<i64> = Set.new()
+    let only_list = member(rec, "comment_only")
+    for i in 0..only_list.len() { let _ = only.insert(number(at(only_list, i))) }
+    let lines = number(member(rec, "lines"))
+    let comment_lines: Set<i64> = Set.new()
+    let comment_list = member(rec, "comments")
+    for i in 0..comment_list.len() { let _ = comment_lines.insert(number(at(at(comment_list, i), 0))) }
+    let bad: Vec<str> = []
+    let l: i64 = 1
+    while l <= lines {
+        if comment_lines.contains(l) || only.contains(l - 1) {
+            if only.contains(l) != cc.lines.comment_only_line(l) { bad.push("${l}") }
+        }
+        l += 1
+    }
+    stats.check("comment_only", bad.is_empty(), path, "lines ${list_text(bad)}")
+
+    let bounds = member(rec, "bounds")
+    if bounds.is_array() {
+        let wrong: Vec<str> = []
+        for i in 0..bounds.len() {
+            let b = at(bounds, i)
+            let line = number(at(b, 0))
+            // Only lines after a comment can follow a directive.
+            if !comment_lines.contains(line - 1) { continue }
+            let want_begin = number(at(b, 1))
+            let want_end = number(at(b, 2))
+            match cc.statement_scope_for_test(parse, true, line - 1) {
+                .Some((gb, ge)) => {
+                    if gb != want_begin || ge != want_end { wrong.push("${line}: (${want_begin}, ${want_end}) got (${gb}, ${ge})") }
+                }
+                .None => wrong.push("${line}: (${want_begin}, ${want_end}) got none")
+            }
+        }
+        stats.check("bounds", wrong.is_empty(), path, list_text(wrong))
+    }
+
+    let ranges = member(rec, "ranges")
+    if !ranges.is_array() { return }
+    let my_ranges: Vec<str> = []
+    for r in cc.cop_disabled_line_ranges() {
+        let parts: Vec<str> = []
+        for x in r.ranges { parts.push("[${x.begin},${x.end}]") }
+        my_ranges.push("[${quoted(r.cop)},${list_text(parts)}]")
+    }
+    let their_ranges: Vec<str> = []
+    for i in 0..ranges.len() {
+        let e = at(ranges, i)
+        let rs_ = at(e, 1)
+        let parts: Vec<str> = []
+        if rs_.is_array() {
+            for n in 0..rs_.len() { parts.push("[${infinite(at(at(rs_, n), 0))},${infinite(at(at(rs_, n), 1))}]") }
+        }
+        their_ranges.push("[${quoted(string(at(e, 0)))},${list_text(parts)}]")
+    }
+    let same = list_text(my_ranges) == list_text(their_ranges)
+    let detail = if same { "" } else { "mine ${list_text(my_ranges)} theirs ${list_text(their_ranges)}" }
+    stats.check("ranges", same, path, detail)
+
+    let detached: Vec<str> = []
+    for i in cc.detached_next_directives() {
+        let all = cc.directives()
+        detached.push("${all[i].line}")
+    }
+    let want_detached = element_texts(member(rec, "detached"))
+    stats.check("detached", list_text(detached) == list_text(want_detached), path, "${list_text(detached)} vs ${list_text(want_detached)}")
+
+    let opt: Vec<str> = []
+    for cop in cc.opt_in_cops().items_view() { opt.push(cop.clone()) }
+    opt.sort()
+    let opt_texts: Vec<str> = []
+    for cop in opt { opt_texts.push(quoted(cop)) }
+    let want_opt = element_texts(member(rec, "opt_in"))
+    stats.check("opt_in", list_text(opt_texts) == list_text(want_opt), path, "${list_text(opt_texts)} vs ${list_text(want_opt)}")
+
+    let extra: Vec<str> = []
+    for e in cc.extra_enabled_comments() {
+        let names: Vec<str> = []
+        for name in e.names { names.push(quoted(name)) }
+        extra.push("[${cc.lines.line_of(e.comment.begin)},${list_text(names)}]")
+    }
+    let want_extra = element_texts(member(rec, "extra"))
+    stats.check("extra", list_text(extra) == list_text(want_extra), path, "${list_text(extra)} vs ${list_text(want_extra)}")
+
+    // Raw offenses: disabled flags.
+    let raw_list = member(rec, "raw")
+    let raw: Vec<rn.offense.Offense> = []
+    let flags: Vec<bool> = []
+    for i in 0..raw_list.len() {
+        let o = at(raw_list, i)
+        let offense = rn.offense.Offense.default()
+        offense.cop_name = string(at(o, 0))
+        offense.severity = .Convention
+        offense.begin = byte_of(src, line_starts, number(at(o, 1)), number(at(o, 2)))
+        offense.end = byte_of(src, line_starts, number(at(o, 3)), number(at(o, 4)))
+        raw.push(move offense)
+        flags.push(at(o, 5).as_bool() ?? false)
+    }
+    let wrong_disabled: Vec<str> = []
+    for i in 0..raw.len() {
+        if cc.offense_disabled(raw[i].cop_name, raw[i].begin, raw[i].end) != flags[i] {
+            let (ol, oc) = line_col(src, line_starts, raw[i].begin)
+            wrong_disabled.push("${raw[i].cop_name} at (${ol}, ${oc}) upstream disabled=${flags[i]}")
+        }
+    }
+    stats.check("disabled", wrong_disabled.is_empty(), path, list_text(wrong_disabled))
+
+    // The redundant-directive pass.
+    let opts = rn.directives.redundant.RedundantOptions.default()
+    let res = rn.directives.redundant.redundant_disables(src, cc, reg, cfg, opts, raw)
+    if res.error is .Some(e) { stats.check("redundant_error", false, path, e) }
+    let my_redundant: Vec<str> = []
+    let edits: Vec<rn.offense.Edit> = []
+    for o in res.offenses {
+        let (rl, rc) = line_col(src, line_starts, o.offense.begin)
+        let (ll, lc) = line_col(src, line_starts, o.offense.end)
+        my_redundant.push("[${quoted(o.offense.message)},${rl},${rc},${ll},${lc},${o.disabled}]")
+        if !o.disabled {
+            for e in o.offense.edits {
+                edits.push(rn.offense.Edit { begin: e.begin, end: e.end, replacement: e.replacement.clone() })
+            }
+        }
+    }
+    let their_redundant: Vec<str> = []
+    let redundant = member(rec, "redundant")
+    for i in 0..redundant.len() {
+        let o = at(redundant, i)
+        // Upstream's messages are annotated with the cop name.
+        let message = string(at(o, 0))
+        while message.starts_with("Lint/RedundantCopDisableDirective: ") {
+            message = message.replace("Lint/RedundantCopDisableDirective: ", "")
+        }
+        let disabled = string(at(o, 5)) == "disabled"
+        their_redundant.push("[${quoted(message)},${number(at(o, 1))},${number(at(o, 2))},${number(at(o, 3))},${number(at(o, 4))},${disabled}]")
+    }
+    stats.check("redundant", list_text(my_redundant) == list_text(their_redundant), path, "\n  mine   ${list_text(my_redundant)}\n  theirs ${list_text(their_redundant)}")
+
+    let corrected = normalized(apply_edits(src, edits))
+    let want = match member(rec, "corrected").as_str() {
+        .Some(s) => move s
+        .None => normalized(src)
+    }
+    stats.check("corrected", corrected == want, path, "\n--- mine\n${corrected}\n--- theirs\n${want}")
+}
+
+@tag("integration")
+test "directives differential" {
+    provide { std.sys.Host, prism.C } {
+        match difftest_env("DIRECTIVES_DIFF") {
+            .None => std.sys.Stdio.eprintln("set DIRECTIVES_DIFF")
+            .Some(input) => {
+                let reg = rn.directives.registry.CopIndex.rubocop_1_92_3()
+                let cfg = rn.directives.registry.StaticConfig.rubocop_1_92_3()
+                let text = std.sys.Fs.read_text(input)?
+                let stats = Stats { names: [], checked: [], bad: [] }
+                for line in text.lines() {
+                    let rec = std.json.Value.parse(line)?
+                    difftest_record(rec, reg, cfg, mut stats)?
+                }
+                for i in 0..stats.names.len() {
+                    std.sys.Stdio.eprintln("${stats.names[i]}: ${stats.checked[i]} checked, ${stats.bad[i]} mismatches")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,176 @@
+namespace rn.cops.layout_empty_lines_around_begin_body
+
+// Expectations are upstream RuboCop 1.92.3's `--format json` output
+// (positions in characters, as upstream reports them).
+
+priv const BEGINNING: str = "Extra empty line detected at `begin` body beginning."
+priv const END: str = "Extra empty line detected at `begin` body end."
+
+/// An offense: (line, 1-based column, length, message) and its one edit as
+/// raw byte offsets.
+@derive(Eq)
+priv struct Row { line: u64, column: u64, length: u64, message: str, begin: u64, end: u64 }
+
+/// Offenses and each cop error as (1-based line, 0-based column).
+priv struct Found { rows: Vec<Row>, errors: Vec<(u64, u64)> }
+
+/// Every edit removes exactly the offense's range.
+priv fn run_full(src: [u8]) -> Found needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let got = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, src)
+    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+    let idx = source.line_index()
+    let errors: Vec<(u64, u64)> = []
+    for e in got.errors {
+        assert e.cop == COP_NAME
+        assert e.class == "NoMethodError"
+        assert e.message == "undefined method `empty?' for nil"
+        errors.push((rs.opt.unwrap(e.line), rs.opt.unwrap(e.column)))
+    }
+    let offenses = got.offenses.clone()
+    rs.seq.sort_by_key(mut offenses, { o => o.begin })
+    let rows: Vec<Row> = []
+    for o in offenses {
+        let (l, c) = idx.line_col(o.begin)
+        assert o.correctable
+        assert o.edits.len() == 1
+        assert o.edits[0].begin == o.begin
+        assert o.edits[0].end == o.end
+        assert o.edits[0].replacement.is_empty()
+        rows.push(Row { line: l, column: c + 1, length: idx.char_len(o.begin, o.end), message: o.message.clone(), begin: o.edits[0].begin, end: o.edits[0].end })
+    }
+    Found { rows, errors }
+}
+
+priv fn run_raw(src: [u8]) -> Vec<Row> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let got = run_full(src)
+    assert got.errors.is_empty()
+    got.rows.clone()
+}
+
+/// The rows are (line, message), each at column 1 with length 1.
+priv fn expect(src: [u8], expected: [(u64, str)]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let got = run_raw(src)
+    assert got.len() == expected.len()
+    for i in 0..got.len() {
+        assert got[i].line == expected[i].0
+        assert got[i].column == 1
+        assert got[i].length == 1
+        assert got[i].message == expected[i].1
+    }
+}
+
+/// The offenses as (line, message), and the errors.
+priv fn lines(src: [u8], offenses: [(u64, str)], errors: [(u64, u64)]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let got = run_full(src)
+    assert got.rows.len() == offenses.len()
+    for i in 0..got.rows.len() {
+        assert got.rows[i].line == offenses[i].0
+        assert got.rows[i].message == offenses[i].1
+    }
+    assert got.errors[..] == errors
+}
+
+test "basic" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        expect(b"begin\n\n  foo\n\nend\n\nbegin\n  foo\nend\n\nbegin\n\n\n  foo\n\n\nend\n", [(2, BEGINNING), (4, END), (12, BEGINNING), (16, END)])
+    }
+}
+
+test "rescue else ensure" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Only the lines after `begin` and before `end` are this cop's.
+        expect(b"begin\n\n  foo\n\nrescue Foo => e\n\n  bar\n\nelse\n\n  baz\n\nensure\n\n  qux\n\nend\n\nbegin\n\nrescue\n\nend\n\nbegin\n\nensure\nend\n", [(2, BEGINNING), (16, END), (20, BEGINNING), (22, END), (26, BEGINNING)])
+    }
+}
+
+test "post loops" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        expect(b"begin\n\n  foo\n\nend while bar\n\nbegin\n\n  foo\n\nend until bar\n\nx += 1 while begin\n\n  y\n\nend\n", [(2, BEGINNING), (4, END), (8, BEGINNING), (10, END), (14, BEGINNING), (16, END)])
+    }
+}
+
+test "nested" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `begin begin\n\nend end`: both begins report line 2 once.
+        expect(b"begin\n\n  begin\n\n    foo\n\n  end\n\nend\n\nbegin begin\n\nend end\n\nbegin\n  begin\n\n    foo\n  end\nend\n\nbegin begin\n\n  x\n\nend\nend\n", [(2, BEGINNING), (4, BEGINNING), (6, END), (8, END), (12, BEGINNING), (17, BEGINNING), (23, BEGINNING), (25, END)])
+    }
+}
+
+test "empty and single line" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `begin\n\nend` reports its one line once, as the beginning;
+        // whitespace-only lines are not empty.
+        expect(b"begin\n\nend\n\nbegin\nend\n\nbegin; end\n\nbegin end\n\nbegin\n\n\nend\n\nbegin\n  \nend\n\nbegin\n\t\n  x\n\t\nend\n", [(2, BEGINNING), (13, BEGINNING), (14, END)])
+    }
+}
+
+test "comments" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        expect(b"begin # comment\n\n  foo\n\n  # trailing\nend\n\nbegin\n  # leading\n\n  foo\n\nend # done\n\nbegin\n=begin\ndoc\n=end\n\nend\n", [(2, BEGINNING), (12, END), (19, END)])
+    }
+}
+
+test "expressions" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        expect(b"x = begin\n\n  1\n\nend\n\ndef foo = begin\n\n  1\nend\n\nfoo(begin\n\n  1\n\nend)\n\n\"#{begin\n\n  1\n\nend}\"\n\nbegin\n\n  1\nend.to_s\n\nfoo&.bar(begin\n\n  2\nend)\n\ny = -> { begin\n\n  3\n\nend }\n", [(2, BEGINNING), (4, END), (8, BEGINNING), (13, BEGINNING), (15, END), (19, BEGINNING), (21, END), (25, BEGINNING), (30, BEGINNING), (35, BEGINNING), (37, END)])
+    }
+}
+
+test "not kwbegin" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `BEGIN`/`END` blocks, a `rescue` modifier and a method's implicit
+        // begin are not `kwbegin`.
+        expect(b"BEGIN {\n\n  foo\n\n}\n\nEND {\n\n  foo\n\n}\n\nfoo rescue\n\nbar\n\ndef foo\n\n  1\n\nrescue\n\n  2\n\nend\n", [])
+    }
+}
+
+test "multibyte" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        expect(b"s = '\xc3\xa9\xe6\x97\xa5\xe6\x9c\xac'; begin\n\n  '\xc3\xbc' # \xc3\xb1\n\nend\n\nbegin # \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\n  \"\xe6\x97\xa5\xe6\x9c\xac\"\n\nend\n", [(2, BEGINNING), (4, END), (8, BEGINNING), (10, END)])
+    }
+}
+
+test "crlf" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // An empty CRLF line is one character, and the correction removes both
+        // bytes. `begin\r\r\n\r\nend` reports its line once.
+        let src: [u8] = b"begin\r\n\r\n  foo\r\n\r\nend\r\n\r\nbegin\r\n  foo\r\n\r\nrescue\r\n\r\nend\r\n\r\nbegin\r\r\n\r\nend\r\n"
+        let got = run_raw(src)
+        let expected: [(u64, str, u64); 4] = [(2, BEGINNING, 7), (4, END, 16), (11, END, 49), (15, BEGINNING, 66)]
+        assert got.len() == expected.len()
+        for i in 0..got.len() {
+            let (l, m, b) = expected[i]
+            assert got[i] == Row { line: l, column: 1, length: 1, message: m.clone(), begin: b, end: b + 2 }
+        }
+    }
+}
+
+test "no final newline" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        expect(b"begin\n\n  foo\n\nend", [(2, BEGINNING), (4, END)])
+        expect(b"begin\n\nend", [(2, BEGINNING)])
+    }
+}
+
+/// A heredoc opened on the last line of code whose body has a line
+/// `__END__` cuts `processed_source.lines` there; `check_line` then reads
+/// `nil` and raises (expectations from upstream 1.92.3).
+test "heredoc data marker line raises" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // The beginning check raises: no offense.
+        lines(b"x\nfoo(<<~X)\n__END__\n#{begin\n\n  a\n\nend}\nX\n", [], [(4, 2)])
+        lines(b"foo <<~X\n__END__\n#{begin\n  a\nend}\nX\n", [], [(3, 2)])
+        lines(b"foo(<<~X)\r\n__END__\r\n#{begin\r\n\r\n  a\r\nend}\r\nX\r\n", [], [(3, 2)])
+        // Each kwbegin raises on its own; a single-line one is not checked.
+        lines(b"foo(<<~X)\n__END__\n#{begin\n\n  begin\n\n    a\n  end\nend}\n#{begin; b; end}\nX\n", [], [(3, 2), (5, 2)])
+        lines(b"\xc3\xa9 = foo(<<~X)\n__END__\n#{ begin\n  a\nend}\nX\n", [], [(3, 3)])
+        // Only the `end` is past the cut: the beginning offense stays.
+        lines(b"foo(<<~X)\n#{begin\n\n  bar(<<~Y)\n__END__\nY\n\nend}\nX\n", [(3, BEGINNING)], [(2, 2)])
+        // Offenses of earlier begins stay.
+        lines(b"begin\n\n  x\n\nend\nfoo(<<~X)\n__END__\n#{begin\n\n  a\nend}\nX\n", [(2, BEGINNING), (4, END)], [(8, 2)])
+        // Near misses: code after the heredoc, `__END__ `, a begin after it.
+        lines(b"foo(<<~X)\n__END__\n#{begin\n\n  a\nend}\nX\nbar\n", [(4, BEGINNING)], [])
+        lines(b"foo(<<~X)\n__END__ \n#{begin\n\n  a\nend}\nX\n", [(4, BEGINNING)], [])
+        lines(b"foo(<<~X)\n__END__\nX\nbegin\n\n  a\nend\n", [(5, BEGINNING)], [])
+    }
+}

@@ -1,9 +1,10 @@
 # frozen_string_literal: true
 
 # Records what `rubocop _1.92.3_` prints for argument vectors that end before
-# any file is inspected, into cases.json next to this script. The Rust test
-# (src/cli/difftest.rs) replays every case through `cli::parse_with` and
-# compares stdout, stderr and the exit status byte for byte.
+# any file is inspected, into cases.json next to this script. The test in
+# src/cli/difftest_tests.blood replays every case through
+# `rn.cli.parse_with` and compares stdout, stderr and the exit status byte
+# for byte.
 #
 #   ruby src/cli/difftest/record.rb          # re-record (about a minute, 2 jobs)
 #

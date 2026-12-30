@@ -1,7 +1,8 @@
 # rubocop-native
 
-A Rust drop-in replacement for the `rubocop` CLI: same config files, same
-offenses, same autocorrect output, same exit codes, much faster. Cops that
+A drop-in replacement for the `rubocop` CLI, written in
+[Blood](https://github.com/anomalyco/blood): same config files, same offenses,
+same autocorrect output, same exit codes, much faster. Cops that
 aren't native yet run in RuboCop itself through a pool of Ruby workers; a
 project using only core RuboCop with default config will never start Ruby.
 
@@ -21,10 +22,21 @@ Project state:
 - [`docs/spike-findings.md`](docs/spike-findings.md): milestone 0 write-up
 - [`docs/bridge-protocol.md`](docs/bridge-protocol.md): Ruby worker protocol
 
+## Building
+
+Install the Blood toolchain that `package.blood` pins and a C compiler. The
+vendored C libraries (Prism, Oniguruma, libyaml) build with the project.
+
+```sh
+blood build --release -o target/release/rubocop-native
+blood test --skip-tag integration   # unit tests
+blood test --tag integration        # runs target/release/rubocop-native
+```
+
 ## Usage
 
 ```sh
-cargo build --release
+blood build --release -o target/release/rubocop-native
 cd some/project
 /path/to/target/release/rubocop-native [rubocop options] [files]
 ```
@@ -46,7 +58,7 @@ Environment:
 
 ```sh
 bench/prepare_corpus.sh                     # pinned corpus + plugin gems
-cargo build --release
+blood build --release -o target/release/rubocop-native
 ruby bench/difftest.rb                      # every repo, src + default config, bridge + native
 ruby bench/difftest.rb --repos sinatra --variants default --modes bridge
 ```
@@ -62,7 +74,7 @@ rubocop-native.
 ## Spike commands
 
 ```sh
-cargo build --release
+blood build --release -o target/release/rubocop-native
 bench/prepare_corpus.sh                     # clone the pinned corpus
 (cd /home/user/corpus/default/rails && rubocop -L | sed "s|^|$PWD/|") > files.txt
 export RUBOCOP_NATIVE_SPIKE=1

@@ -1,5 +1,8 @@
 # Milestone 1 module contract
 
+> Written when the project was in Rust, and kept as a record: the signatures
+> below are the Rust ones. The Blood modules have the same names and jobs.
+
 Milestone 1 is built in parallel by several workers, each owning a disjoint
 set of files, then integrated by the lead into one runner (`src/runner.rs`,
 `src/main.rs`). This page is the contract between them. Upstream behaviour

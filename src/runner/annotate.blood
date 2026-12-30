@@ -1,0 +1,303 @@
+/// What `Cop::Base` does to an offense after the cop reports it, for the
+/// offenses the runner's own cops produce (native cops,
+/// `Lint/RedundantCopDisableDirective`) and, for messages, the bridge's too:
+/// `find_severity` (the `Severity` override), `use_corrector`/`new_offense`
+/// (`AutoCorrect`), and `MessageAnnotator#annotate`.
+namespace rn.runner.annotate
+
+/// The run options `MessageAnnotator` reads.
+@derive(Default)
+pub struct AnnotateOptions {
+    debug: bool
+    /// `-D`/`--[no-]display-cop-names`.
+    display_cop_names: Option<bool>
+    /// The last `-f` value as given (`options[:format]`).
+    format: Option<str>
+    extra_details: bool
+    display_style_guide: bool
+}
+
+pub fn AnnotateOptions.from_options(o: rn.cli.options.Options) -> AnnotateOptions {
+    AnnotateOptions { debug: o.debug, display_cop_names: o.display_cop_names, format: o.format.clone(), extra_details: o.extra_details, display_style_guide: o.display_style_guide }
+}
+
+/// `MessageAnnotator` for one (config, cop) pair.
+@derive(Copy)
+pub struct Annotator {
+    config: view rn.config.config.Config
+    cop_name: view str
+    cop_config: view rn.config.config.CopConfig
+    opts: view AnnotateOptions
+}
+
+pub fn Annotator.all_cops(self_: Annotator, key: str) -> Option<view rn.config.value.Value> { self_.config.all_cops(key) }
+
+pub fn Annotator.display_cop_names(self_: Annotator) -> bool {
+    if self_.opts.debug { return true }
+    match self_.opts.display_cop_names {
+        .Some(false) => return false
+        .Some(true) => return true
+        .None => {}
+    }
+    if self_.opts.format == Option.Some("json") { return false }
+    (match self_.all_cops("DisplayCopNames") { .Some(x0_) => x0_.truthy(), .None => false })
+}
+
+pub fn Annotator.extra_details(self_: Annotator) -> bool {
+    self_.opts.extra_details || (match self_.all_cops("ExtraDetails") { .Some(x1_) => x1_.truthy(), .None => false })
+}
+
+pub fn Annotator.details(self_: Annotator) -> Option<str> {
+    match self_.cop_config.get("Details") {
+        .None | .Some(rn.config.value.Value.Nil) => .None
+        .Some(v) => {
+            let s = v.to_s()
+            (if (!s.is_empty()) { Option.Some(s) } else { Option<str>.None })
+        }
+    }
+}
+
+pub fn Annotator.style_guide_base_url(self_: Annotator) -> Option<str> {
+    let dept = match rs.text.rfind(self_.cop_name, "/") {
+        .Some(i) => self_.cop_name[..i]
+        .None => ""
+    }
+    let from_dept = match self_.config.get(dept) {
+        .Some(rn.config.value.Value.Hash(h)) => (match (match rn.config.value.hget(h, "StyleGuideBaseURL") { .Some(x3_) if (match x3_ { v => v.truthy() }) => Option.Some(x3_), _ => Option<view rn.config.value.Value>.None }) { .Some(x2_) => Option.Some(x2_.to_s()), .None => Option<str>.None })
+        _ => Option<str>.None
+    }
+    (match from_dept { .Some(x6_) => Option.Some(x6_), .None => ({
+        (match (match self_.all_cops("StyleGuideBaseURL") { .Some(x5_) if (match x5_ { v => v.truthy() }) => Option.Some(x5_), _ => Option<view rn.config.value.Value>.None }) { .Some(x4_) => Option.Some(x4_.to_s()), .None => Option<str>.None })
+    }) })
+}
+
+pub fn Annotator.style_guide_url(self_: Annotator) -> Option<str> {
+    let url = match self_.cop_config.get("StyleGuide") {
+        .None | .Some(rn.config.value.Value.Nil) => return .None
+        .Some(v) => v.to_s()
+    }
+    if url.is_empty() { return .None }
+    match self_.style_guide_base_url() {
+        .Some(base) if !base.is_empty() => .Some(uri_join(base, url))
+        _ => .Some(move url)
+    }
+}
+
+pub fn Annotator.reference_urls(self_: Annotator) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["References", "Reference"] {
+        match self_.cop_config.get(key) {
+            .None | .Some(rn.config.value.Value.Nil) => {}
+            .Some(rn.config.value.Value.Array(a)) => rs.seq.extend(mut out, ({
+                let o7_: Vec<str> = []
+                for x9_ in a {
+                    let x8_ = x9_.to_s()
+                    o7_.push(x8_)
+                }
+                o7_
+            }))
+            .Some(v) => out.push(v.to_s())
+        }
+    }
+    rs.seq.retain(mut out, { u => !u.is_empty() })
+    out
+}
+
+pub fn Annotator.urls(self_: Annotator) -> Vec<str> {
+    let out = rs.opt.list(self_.style_guide_url())
+    rs.seq.extend(mut out, self_.reference_urls())
+    out
+}
+
+/// `MessageAnnotator#annotate` of an offense's message, which may be
+/// a Ruby string that is not plain text (see `src/rstring.rs`).
+pub fn Annotator.annotate_offense(self_: Annotator, mut o: rn.offense.Offense) {
+    if o.message_state.is_none() {
+        o.message = self_.annotate(o.message)
+        return
+    }
+    // When it is an error, upstream's `add_offense` raises
+    // `Encoding::CompatibilityError` (a binary message with non-ASCII
+    // bytes, and non-ASCII `Details` or URLs); not reproduced, the
+    // message stays unannotated.
+    if self_.annotate_rstr(o.message_rstr()) is .Ok(m) { o.set_message_rstr(move m) }
+}
+
+/// `MessageAnnotator#annotate` on a Ruby string.
+pub fn Annotator.annotate_rstr(self_: Annotator, move message: rn.rstring.RStr) -> Result<rn.rstring.RStr, rn.rstring.RubyError> {
+    let m = message
+    if self_.display_cop_names() {
+        // "#{cop_name}: #{message}"
+        m = (match rn.rstring.RStr.interp([rn.rstring.RStr.utf8(self_.cop_name), rn.rstring.RStr.utf8(": "), m]) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) })
+    }
+    if self_.extra_details() && self_.details() is .Some(d) {
+        // message += " #{details}"
+        m = (match m.plus(rn.rstring.RStr.utf8(" ${d}")) { .Ok(t13_) => t13_, .Err(e_) => return .Err(e_) })
+    }
+    if self_.display_style_guide() {
+        let urls = self_.urls()
+        if !urls.is_empty() {
+            // "#{message} (#{links})"
+            m = (match rn.rstring.RStr.interp([m, rn.rstring.RStr.utf8(" ("), rn.rstring.RStr.utf8(rs.seq.join(urls, ", ")), rn.rstring.RStr.utf8(")")]) { .Ok(t14_) => t14_, .Err(e_) => return .Err(e_) })
+        }
+    }
+    .Ok(move m)
+}
+
+pub fn Annotator.display_style_guide(self_: Annotator) -> bool {
+    self_.opts.display_style_guide || (match self_.all_cops("DisplayStyleGuide") { .Some(x15_) => x15_.truthy(), .None => false })
+}
+
+/// `MessageAnnotator#annotate`.
+pub fn Annotator.annotate(self_: Annotator, message: str) -> str {
+    let m = if self_.display_cop_names() { "${self_.cop_name}: ${message}" } else { message.clone() }
+    if self_.extra_details() && self_.details() is .Some(d) {
+        m.push_scalar(' ')
+        m.push(d)
+    }
+    if self_.display_style_guide() {
+        let urls = self_.urls()
+        if !urls.is_empty() { m = "${m} (${rs.seq.join(urls, ", ")})" }
+    }
+    m
+}
+
+/// `Cop::Base#custom_severity`: `Ok(None)` without a `Severity` key, `Err`
+/// with upstream's warning text for an invalid one.
+pub fn custom_severity(cop_config: rn.config.config.CopConfig) -> Result<Option<rn.offense.Severity>, str> {
+    match cop_config.get("Severity") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(Option<rn.offense.Severity>.None)
+        .Some(v) => {
+            let s = v.to_s()
+            match rn.offense.Severity.parse(s) {
+                .Some(sev) => .Ok(Option.Some(sev))
+                .None => .Err("Warning: Invalid severity '${s}'. Valid severities are info, refactor, convention, warning, error, fatal.")
+            }
+        }
+    }
+}
+
+/// `AutoCorrect` as `Cop::Base` reads it: `(correctable, keep edits)` for an
+/// offense whose cop offered a correction. Without `-a`, an offense is
+/// correctable when `AutoCorrect` is `always`/`true` (the default), or
+/// `contextual` outside editor mode; `false`/`disabled` also drops the edits.
+pub fn autocorrect_policy(cop_config: rn.config.config.CopConfig, editor_mode: bool) -> (bool, bool) {
+    let v = (cop_config.get("AutoCorrect").clone() ?? rn.config.value.Value.str("always"))
+    let always = v == rn.config.value.Value.Bool(true) || v == rn.config.value.Value.str("always")
+    let contextual = v == rn.config.value.Value.str("contextual")
+    let disabled = v == rn.config.value.Value.Bool(false) || v == rn.config.value.Value.str("disabled")
+    (always || (contextual && !editor_mode), !disabled)
+}
+
+/// Applies `Severity`, `AutoCorrect` and `Safe`/`SafeAutoCorrect` to an
+/// offense of the runner's own.
+/// An invalid-severity warning goes to `warnings` (upstream prints it once
+/// per offense).
+pub fn apply_overrides(mut o: rn.offense.Offense, cop_config: rn.config.config.CopConfig, editor_mode: bool, mut warnings: Vec<str>) {
+    match custom_severity(cop_config) {
+        .Ok(.Some(s)) => { o.severity = s }
+        .Ok(.None) => {}
+        .Err(w) => warnings.push(w.clone())
+    }
+    // `Offense#correction_safe` is `safe_autocorrect?`:
+    // `cop_config.fetch('Safe', true) && cop_config.fetch('SafeAutoCorrect', true)`.
+    o.correction_safe = apply_overrides_flag(cop_config, "Safe") && apply_overrides_flag(cop_config, "SafeAutoCorrect")
+    if o.correctable {
+        let (correctable, keep_edits) = autocorrect_policy(cop_config, editor_mode)
+        o.correctable = correctable
+        if !keep_edits { o.edits.clear() }
+    }
+}
+
+/// Ruby's `URI.join(base, url).to_s` for the URLs style guides use
+/// (RFC 3986 reference resolution).
+pub fn uri_join(base: str, reference: str) -> str {
+    if uri_join_has_scheme(reference) { return reference.clone() }
+    let (scheme, rest) = match rs.text.find(base, ":") {
+        .Some(i) if uri_join_has_scheme(base) => (base[..i].clone(), base[i + 1..].clone())
+        _ => ("", base.clone())
+    }
+    let (authority, path_q) = match rs.text.strip_prefix(rest, "//") {
+        .Some(r) => {
+            let end = (rs.text.find_by(r, { c => c == '/' || c == '?' || c == '#' }) ?? r.len())
+            (Option<str>.Some(r[..end].clone()), r[end..].clone())
+        }
+        .None => (Option<str>.None, rest)
+    }
+    let path_q = (({
+        let o21_: Option<view str> = .None
+        for x20_ in rs.text.split(path_q, "#") {
+            o21_ = .Some(x20_)
+            break
+        }
+        o21_
+    }) ?? "")
+    let (bpath, bquery) = match rs.text.find(path_q, "?") {
+        .Some(i) => (path_q[..i].clone(), Option<str>.Some(path_q[i..].clone()))
+        .None => (path_q.to_owned(), Option<str>.None)
+    }
+    let prefix: str = ({
+        let p: str = ""
+        if !scheme.is_empty() {
+            p.push(scheme)
+            p.push_scalar(':')
+        }
+        if authority is .Some(a) {
+            p.push("//")
+            p.push(a)
+        }
+        p
+    })
+    if rs.text.strip_prefix(reference, "//") is .Some(r) {
+        return "${scheme}${if scheme.is_empty() { "" } else { ":" }}//${r}"
+    }
+    if reference.is_empty() { return "${prefix}${bpath}${(bquery ?? "")}" }
+    if reference.starts_with("#") { return "${prefix}${bpath}${(bquery ?? "")}${reference}" }
+    if reference.starts_with("?") { return "${prefix}${bpath}${reference}" }
+    let (rpath, rtail) = match rs.text.find_by(reference, { c => c == '?' || c == '#' }) {
+        .Some(i) => (reference[..i].clone(), reference[i..].clone())
+        .None => (reference.clone(), "")
+    }
+    let merged = if rpath.starts_with("/") { rpath.clone() } else if authority.is_some() && bpath.is_empty() { "/${rpath}" } else {
+        match rs.text.rfind(bpath, "/") {
+            .Some(i) => "${bpath[..=i]}${rpath}"
+            .None => rpath.clone()
+        }
+    }
+    "${prefix}${remove_dot_segments(merged)}${rtail}"
+}
+
+priv fn remove_dot_segments(path: str) -> str {
+    let out: Vec<str> = []
+    let segs = rs.text.split(path, "/")
+    for i in 0..segs.len() {
+        let last = i + 1 == segs.len()
+        match segs[i] {
+            "." => { if last { out.push("") } }
+            ".." => {
+                if out.len() > 1 { let _ = out.try_pop() }
+                if last { out.push("") }
+            }
+            s => out.push(s.to_owned())
+        }
+    }
+    rs.seq.join(out, "/")
+}
+
+pub fn apply_overrides_flag(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(x16_) => x16_.truthy(), .None => true }) }
+
+pub fn uri_join_has_scheme(s: str) -> bool {
+    (match rs.text.find(s, ":") { .Some(i) => ({
+        i > 0 && ({
+            let o18_ = true
+            for x17_ in rs.text.chars(s[..i]) {
+                let c = x17_
+                if !(rs.char.is_ascii_alphanumeric(c) || "+-.".contains(std.text.from_scalar(c))) {
+                    o18_ = false
+                    break
+                }
+            }
+            o18_
+        }) && rs.text.starts_with_by(s, { c => rs.char.is_ascii_alphabetic(c) })
+    }), .None => false })
+}

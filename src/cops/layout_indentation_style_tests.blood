@@ -1,0 +1,126 @@
+namespace rn.cops.layout_indentation_style
+
+/// (line, 1-based column, length, message) per offense, and the source with
+/// every offense's edits applied.
+priv fn run(src: [u8], options: str) -> (Vec<(u64, u64, u64, str)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let run_ = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${options}", COP_NAME, src)
+    let offenses = run_.offenses.clone()
+    rs.seq.sort_by_key(mut offenses, { o => o.begin })
+    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+    let idx = source.line_index()
+    let summary: Vec<(u64, u64, u64, str)> = []
+    for o in offenses {
+        let (l, c) = idx.line_col(o.begin)
+        summary.push((l, c + 1, idx.char_len(o.begin, o.end), o.message.clone()))
+    }
+    (move summary, corrected(src, offenses))
+}
+
+/// `src» with every offense's correction applied, last edit first.
+priv fn corrected(src: [u8], offenses: [rn.offense.Offense]) -> Vec<u8> {
+    let edits: Vec<(u64, u64, Vec<u8>)> = []
+    for o in offenses {
+        if o.corrector is .Some(c) {
+            for e in c.as_replacements() { edits.push((e.0, e.1, e.2.clone())) }
+        } else {
+            for e in o.edits { edits.push((e.begin, e.end, e.replacement.clone())) }
+        }
+    }
+    rs.seq.sort_by_key(mut edits, { e => e.0 })
+    let out = src.to_vec()
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        rs.bytes.splice(mut out, edits[i].0, edits[i].1, edits[i].2)
+    }
+    move out
+}
+
+priv const TAB: str = "Tab detected in indentation."
+priv const SPACE: str = "Space detected in indentation."
+
+priv fn lines_of(v: [(u64, u64)], msg: str) -> Vec<(u64, u64, u64, str)> {
+    let out: Vec<(u64, u64, u64, str)> = []
+    for p in v { out.push((p.0, 1, p.1, msg.clone())) }
+    move out
+}
+
+priv fn replaced(style: Style, move width: Width, text: [u8]) -> str {
+    let c = Configured { style, width: move width }
+    match c.replacement(text) {
+        .Ok(r) => "ok ${rs.opt.unwrap(rs.bytes.utf8(r))}"
+        .Err(e) => "${e.0}: ${e.1}"
+    }
+}
+
+priv fn other(class: str, coerced: str) -> Width { Width.Other { class: class.clone(), coerced: coerced.clone() } }
+
+test "spaces style reports through the last leading tab" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(b"def foo\n\tbar\n \tbaz\n\t  qux\n  \t\t x\n\x0c\tff\n\t\n  ok\nend\n", "")
+        assert offenses == lines_of([(2, 1), (3, 2), (4, 1), (5, 4), (6, 2), (7, 1)], TAB)
+        assert out.view_of() == b"def foo\n  bar\n   baz\n    qux\n       x\n\x0c  ff\n  \n  ok\nend\n"
+    }
+}
+
+test "string literals and heredoc bodies are skipped" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Delimited strings, xstrs and heredoc bodies are skipped; the
+        // terminator's indentation, `%w» elements, regexps, dsyms, `=begin»
+        // comments and the second line of an implicit concatenation are not.
+        let src = b"x = \"a\n\tb\n\t\"\ny = <<-A\n\tbody\n\tA\nz = <<~B\n\t\tone #{\"\n\tinner\"}\n\t  B\nw = `ls\n\tfoo`\nv = %w[a\n\tb]\nr = /a\n\tb/\ns = :\"a\n\tb\"\n=begin\n\tin comment\n=end\n\"a\" \\\n\t\"b\"\n"
+        let (offenses, _) = run(src, "")
+        assert offenses == lines_of([(6, 1), (10, 1), (14, 1), (16, 1), (18, 1), (20, 1), (23, 1)], TAB)
+    }
+}
+
+test "data section is not checked" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, _) = run(b"x = <<~A\n__END__\n\tfoo\nA\n\tbar\n__END__\n\tbaz\n", "")
+        assert offenses == lines_of([(5, 1)], TAB)
+    }
+}
+
+test "crlf and multibyte" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(std.bytes.of_str("def foo\r\n\tbar\r\n  baz\r\nend\r\nx = \"a\r\n\tb\"\r\n\tq = \"日本\"\r\n"), "")
+        assert offenses == lines_of([(2, 1), (7, 1)], TAB)
+        assert out.view_of() == std.bytes.of_str("def foo\r\n  bar\r\n  baz\r\nend\r\nx = \"a\r\n\tb\"\r\n  q = \"日本\"\r\n")
+    }
+}
+
+test "tabs style corrects spaces by width" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(b"def x\n  \"abc\n  \"\n    p(1,\n     2)\n \n\t  y\nend\n", "Layout/IndentationStyle:\n  EnforcedStyle: tabs\n")
+        assert offenses == lines_of([(2, 2), (4, 4), (5, 5), (6, 1)], SPACE)
+        assert out.view_of() == b"def x\n\t\"abc\n  \"\n\t\tp(1,\n\t\t2)\n\n\t  y\nend\n"
+    }
+}
+
+test "indentation width falls back to layout indentation width" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"if x\n\ty\n      z\nend\n"
+        let (_, out) = run(src, "Layout/IndentationWidth:\n  Width: 4\n")
+        assert out.view_of() == b"if x\n    y\n      z\nend\n"
+        let (_, out) = run(src, "Layout/IndentationWidth:\n  Width: 4\nLayout/IndentationStyle:\n  IndentationWidth: 3\n")
+        assert out.view_of() == b"if x\n   y\n      z\nend\n"
+        let (offenses, out) = run(src, "Layout/IndentationWidth:\n  Width: 4\nLayout/IndentationStyle:\n  EnforcedStyle: tabs\n")
+        assert offenses == lines_of([(3, 6)], SPACE)
+        assert out.view_of() == b"if x\n\ty\n\tz\nend\n"
+    }
+}
+
+test "corrector errors match upstream" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert replaced(Style.Spaces, Width.Int(0), b"\t ") == "ok  "
+        assert replaced(Style.Spaces, Width.Int(-1), b"\t") == "ArgumentError: negative argument"
+        assert replaced(Style.Tabs, Width.Int(-3), b"  ") == "ArgumentError: negative argument"
+        assert replaced(Style.Tabs, Width.Int(0), b"  ") == "ZeroDivisionError: divided by 0"
+        assert replaced(Style.Spaces, Width.Float(2.5), b"\t") == "ok   "
+        assert replaced(Style.Tabs, Width.Float(2.5), b"     ") == "ok \t\t"
+        assert replaced(Style.Tabs, Width.Float(-0.0), b" ") == "RangeError: float -Inf out of range of integer"
+        assert replaced(Style.Spaces, Width.Float(0.0 / 0.0), b"\t") == "RangeError: float NaN out of range of integer"
+        assert replaced(Style.Spaces, other("true", "true"), b"\t") == "TypeError: no implicit conversion of true into Integer"
+        assert replaced(Style.Tabs, other("Symbol", ":a"), b" ") == "TypeError: :a can't be coerced into Integer"
+    }
+}

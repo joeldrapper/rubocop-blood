@@ -1,0 +1,137 @@
+/// Autocorrection support for the runner: which cops correct
+/// (`AutocorrectLogic`), collating the cops' correctors into the file's
+/// (`Team#collate_corrections`), writing the corrected source the way
+/// upstream does, and the infinite-loop message.
+namespace rn.runner.correct
+
+/// `Runner.MAX_ITERATIONS`.
+pub const MAX_ITERATIONS: u64 = 200
+
+/// `Cop::Base.support_autocorrect?` of a core cop.
+pub fn supports_autocorrect(cop: str) -> bool {
+    rs.seq.binary_search_by(rn.runner.autocorrect_meta.SUPPORTED, { c => c.cmp(cop) }).is_ok()
+}
+
+/// `autocorrect_incompatible_with` of a core cop.
+pub fn incompatible_with(cop: str) -> Vec<str> { rn.runner.autocorrect_meta.incompatible_with(cop) }
+
+/// `AutocorrectLogic#autocorrect?` for a cop that supports autocorrect,
+/// in an autocorrecting run.
+pub fn autocorrect_enabled(cop_config: rn.config.config.CopConfig, mode: rn.runner.selection.AutocorrectMode, editor_mode: bool) -> bool {
+    match cop_config.get("AutoCorrect") {
+        .Some(rn.config.value.Value.Bool(false)) => return false
+        .Some(v) => {
+            let word = v.as_str() ?? ""
+            // `contextual_autocorrect_held_back?`: `--editor-mode` enables LSP mode.
+            if word == "disabled" || (editor_mode && word == "contextual") { return false }
+        }
+        .None => {}
+    }
+    !mode.safe || safe_autocorrect(cop_config)
+}
+
+/// `AutocorrectLogic#safe_autocorrect?`
+pub fn safe_autocorrect(cop_config: rn.config.config.CopConfig) -> bool {
+    rn.runner.annotate.apply_overrides_flag(cop_config, "Safe") && rn.runner.annotate.apply_overrides_flag(cop_config, "SafeAutoCorrect")
+}
+
+/// One cop's corrector, for collation.
+pub struct CopCorrection {
+    /// The cop's position in the team (`Team#cops` order).
+    order: u64
+    cop: str
+    corrector: rn.corrector.Corrector
+    incompatible: Vec<str>
+}
+
+/// `Team#collate_corrections`: merges the cops' correctors in team order.
+/// A cop incompatible with one already applied is skipped
+/// (`autocorrect_incompatible?`, either direction); a corrector that
+/// clobbers the merged one is dropped (`suppress_clobbering`), and still
+/// counts as applied. `None` when nothing is left to correct.
+pub fn collate(len: u64, move cops: Vec<CopCorrection>) -> Option<rn.corrector.Corrector> {
+    let cops = move cops
+    rs.seq.sort_by_key(mut cops, { c => c.order })
+    let team = rn.corrector.Corrector.new(len)
+    let applied: Vec<u64> = []
+    for i in 0..cops.len() {
+        if cops[i].corrector.is_empty() { continue }
+        if applied.any({ a => cops[i].incompatible.contains(cops[a].cop) || cops[a].incompatible.contains(cops[i].cop) }) { continue }
+        let _ = team.merge(cops[i].corrector)
+        applied.push(i)
+    }
+    (if (!team.is_empty()) { Option.Some(team) } else { Option<rn.corrector.Corrector>.None })
+}
+
+/// `Corrector#rewrite` as upstream writes it: the corrector rewrites
+/// Parser's buffer source, so the unchanged parts of the file come out
+/// re-encoded to UTF-8 and with LF line endings (`SourceFile.buffer_bytes`).
+pub fn corrected_source(src: rn.source.SourceFile, corrector: rn.corrector.Corrector) -> Vec<u8> {
+    corrector.rewrite_with(src.raw.len(), { b, e, out => src.buffer_bytes(b, e, mut out) })
+}
+
+/// The message of the `Encoding.CompatibilityError` upstream's
+/// `Corrector#rewrite` raises on `corrector` (see
+/// [`rn.corrector.RubyEncoding`]): `Buffer#source` is ASCII-8BIT for a
+/// binary file and UTF-8 otherwise, and its runs keep their ASCII-ness
+/// (transcoding an ASCII-compatible encoding to UTF-8 maps non-ASCII bytes
+/// to non-ASCII ones, CRLF to LF). `None` unless a cop tagged a replacement.
+pub fn rewrite_encoding_error(src: rn.source.SourceFile, corrector: rn.corrector.Corrector) -> Option<str> {
+    let enc = if src.encoding().is_binary() { rn.corrector.RubyEncoding.Binary } else { rn.corrector.RubyEncoding.Utf8 }
+    corrector.incompatible_encodings(src.raw.len(), enc, { b, e => rs.bytes.is_ascii(src.raw[b..e]) })
+}
+
+/// `Util.replace_file_contents`: through symlinks, via a temporary file
+/// renamed over the original (keeping its permissions), or a direct write
+/// where that is not possible.
+pub fn replace_file_contents(path: str, contents: Vec<u8>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let given = rn.rstring.fs_path(path)
+    let real = match try std.sys.Fs.resolve(path) {
+        .Ok(p) => std.path.OsPath.from_str(p)
+        // A name that is not UTF-8 has no resolved spelling: a direct write
+        // still goes through the link.
+        .Err(_) => {
+            match try std.sys.Fs.stat_os(given) {
+                .Ok(m) if m.kind == .File => given.clone()
+                _ => return std.sys.Fs.write_os(given, contents)?
+            }
+        }
+    }
+    let mode = match try std.sys.Fs.stat_follow_os(real) {
+        .Ok(m) if m.mode & 0o222u16 != 0u16 => m.mode.to_u32()
+        _ => return std.sys.Fs.write_os(real, contents)?
+    }
+    let nanos = std.sys.Clock.wall().ns % 1000000000
+    let suffix: [u8] = ".${std.sys.Process.pid()}.${nanos}.rubocop.tmp"
+    let tmp_name: Vec<u8> = []
+    tmp_name.push_bytes(std.path.OsPath.view_of(real))
+    tmp_name.push_bytes(suffix)
+    let tmp = std.path.OsPath.from_bytes(tmp_name)
+    if (try write_and_rename(tmp, real, contents, mode)).is_err() {
+        let _ = try std.sys.Fs.remove_os(tmp)
+        std.sys.Fs.write_os(real, contents)?
+    }
+}
+
+priv fn write_and_rename(tmp: std.path.OsPath, real: std.path.OsPath, contents: Vec<u8>, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_os(tmp, contents)?
+    let fd = std.sys.Fs.open_os(tmp, .ReadWrite)?
+    let set = try std.sys.set_file_mode(fd, mode & 0o7777u32)
+    std.sys.Fs.close_quiet(move fd)
+    match set { .Ok(_) => {}, .Err(e) => fail e }
+    std.sys.Fs.rename_os(tmp, real)?
+}
+
+/// `Runner.InfiniteCorrectionLoop#message`: the cops of each iteration
+/// from `start` on (`offenses_by_iteration[loop_start..]`).
+pub fn infinite_loop_message(path: str, by_iteration: [Vec<str>], start: u64) -> str {
+    let cause: Vec<str> = []
+    for cops in by_iteration[std.num.min(start, by_iteration.len())..] {
+        let distinct: Vec<str> = []
+        for c in cops {
+            if !distinct.contains(c) { distinct.push(c.clone()) }
+        }
+        cause.push(rs.seq.join(distinct, ", "))
+    }
+    "Infinite loop detected in ${path} and caused by ${rs.seq.join(cause, " -> ")}"
+}

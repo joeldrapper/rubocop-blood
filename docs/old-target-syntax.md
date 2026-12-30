@@ -51,7 +51,7 @@ LALR grammar for the target version; it cannot be reproduced from Prism's AST.
 
 ## Implementation (2026-12-21, option A)
 
-`src/runner/old_syntax.rs` decides targets 2.7 to 3.2. A file skips the
+`src/runner/old_syntax.blood` decides targets 2.7 to 3.2. A file skips the
 bridge when Prism parses it cleanly at Ruby 3.3 (UTF-8 source, no other
 encoding named by a magic comment, no plugin loaded), its tree uses no
 construct newer than the target (endless methods, `=>`, find patterns and

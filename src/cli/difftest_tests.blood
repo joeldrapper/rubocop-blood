@@ -1,0 +1,121 @@
+// Differential test against `rubocop _1.92.3_`: replays the cases that
+// `difftest/record.rb` recorded (argument vectors that end before any file
+// is inspected) and compares stdout, stderr and exit status.
+//
+// For a case that parses, this does what `CLI#run` does next for the
+// exiting options the vectors use (`-v`, `-V`): print the parse warnings,
+// then the version. `-V` uses the Ruby runtime of the machine that
+// recorded the cases and the default target Ruby (2.7, no config).
+
+namespace rn.cli
+
+priv const CASES: str = "src/cli/difftest/cases.json"
+
+priv fn recorded_runtime() -> rn.cli.version.RubyRuntime {
+    rn.cli.version.RubyRuntime {
+        parser_version: "3.3.14.0",
+        prism_version: "2.1.0",
+        rubocop_ast_version: "1.53.0",
+        ruby_engine: "ruby",
+        ruby_version: "3.3.6",
+        ruby_platform: "x86_64-linux",
+    }
+}
+
+/// (stdout, stderr, status), or `Err` when the case would inspect files.
+priv fn simulate(args: [Vec<u8>], env: ParseEnv) -> Result<(str, str, i32), str> needs { std.sys.Fs, std.sys.Process } {
+    let opts = match move parse_with(args, env) {
+        .Ok(o) => move o
+        .Err(x) => return .Ok((x.stdout.clone(), x.stderr.clone(), x.status))
+    }
+    match opts.exiting_command() {
+        .Some(.Version) => {
+            let out = rn.cli.version.command_output(opts) {
+                let runtime = recorded_runtime()
+                let ctx = rn.cli.version.VersionContext { target_ruby_version: 2.7 }
+                rn.cli.version.verbose(runtime, ctx)
+            }
+            .Ok((move out, opts.warnings.clone(), 0))
+        }
+        _ => .Err("would run a command other than the version, or inspect")
+    }
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str fails { NotFound } { v.get(key)?.as_str() ?? rs.panic("a string") }
+
+priv fn env_entry(env: std.json.Value, key: str) -> Option<str> {
+    match env.get_view(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+/// Writes a case's `files` under `dir`.
+priv fn write_files(dir: str, files: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match files {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let full = std.path.join(dir, keys[i])
+                let bytes: [u8] = full
+                let slash = bytes.len()
+                while slash > 0 && bytes[slash - 1] != '/' { slash -= 1 }
+                std.sys.Fs.make_dir_all(std.text.from_utf8_lossy(bytes[..slash - 1]))?
+                std.sys.write_text(full, values[i].as_str() ?? rs.panic("a string"))?
+            }
+        }
+        _ => rs.panic("files is an object")
+    }
+}
+
+test "cli matches upstream" {
+    provide { std.sys.Host } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text(CASES)?)?
+        assert cases.len() >= 60
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            let case_ = cases.at(i)?
+            let dir = std.test.TempDir.with_prefix("rubocop-native-cli-diff")?
+            let cwd = dir.path().clone()
+            defer std.test.TempDir.close_quiet(move dir)
+            write_files(cwd, case_.get("files")?)?
+            let envv = case_.get("env")?
+            let env = ParseEnv {
+                rubocop_opts: env_entry(envv, "RUBOCOP_OPTS"),
+                cwd: cwd.clone(),
+                posixly_correct: env_entry(envv, "POSIXLY_CORRECT").is_some(),
+                color: (env_entry(envv, "CLICOLOR_FORCE") ?? "") == "1",
+                utf8_locale: false,
+            }
+            let given = case_.get("args")?
+            let args: Vec<Vec<u8>> = []
+            for n in 0..given.len() {
+                let a = given.at(n)?.as_str() ?? rs.panic("a string")
+                args.push(std.bytes.of_str(a))
+            }
+            let want_out = text_at(case_, "stdout")?
+            let want_err = text_at(case_, "stderr")?
+            let want_status = case_.get("status")?.as_i64() ?? rs.panic("a number")
+            let label = "${given.encode()} env=${envv.encode()}"
+            match simulate(args, env) {
+                .Err(e) => failures.push("${label}: ${e}")
+                .Ok((out, err, status)) => {
+                    let ok = if case_.get("loose")?.as_bool() ?? false {
+                        // Upstream adds a Ruby backtrace; compare the message.
+                        let first = err.split("\n")
+                        status.to_i64() == want_status && !err.is_empty() && want_err.contains(first[0])
+                    } else {
+                        out == want_out && err == want_err && status.to_i64() == want_status
+                    }
+                    if !ok {
+                        failures.push("${label}\n  want: (${want_out}, ${want_err}, ${want_status})\n  got:  (${out}, ${err}, ${status})")
+                    }
+                }
+            }
+        }
+        if !failures.is_empty() {
+            std.sys.Stdio.eprintln("${failures.len()} of ${cases.len()} cases differ:")
+            for f in failures { std.sys.Stdio.eprintln(f) }
+        }
+        assert failures.is_empty()
+    }
+}

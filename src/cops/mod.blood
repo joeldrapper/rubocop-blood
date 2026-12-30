@@ -50,7 +50,11 @@ pub struct CorrectionOnly { visited_at: u64, corrector: rn.corrector.Corrector }
 
 /// An exception upstream's cop raises on this file, which the runner reports
 /// as RuboCop does ("An error occurred while ... cop was inspecting ...").
-pub struct CopError { cop: str, line: Option<u64>, column: Option<u64>, class: str, message: str }
+pub struct CopError {
+    cop: str, line: Option<u64>, column: Option<u64>, class: str, message: str,
+    /// Reported by [Report.error_at_end].
+    at_end: bool = false
+}
 
 /// Where cops leave what is not an offense. The runner drains it after each cop.
 pub service Report {
@@ -67,6 +71,49 @@ pub service Report {
     fn set_force_abort(at: Option<u64>)
     /// Forgets the last file.
     fn next_file()
+}
+
+struct ReportState { errors: Vec<CopError>, corrections: Vec<CorrectionOnly>, force_abort: Option<Option<u64>> }
+
+priv fn new_report_state() -> Shared<Mutex<ReportState>> {
+    Shared.new_mutex(ReportState { errors: [], corrections: [], force_abort: .None })
+}
+
+priv fn end_report(move state: Shared<Mutex<ReportState>>) { Shared.release_mutex(move state) }
+
+/// Keeps what the cops of one inspecting thread report.
+pub layer Report.Live(): Report {
+    let state: Shared<Mutex<ReportState>> = new_report_state()
+    // Most cops report nothing: draining them only reads this.
+    let dirty: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    defer end_report(move state)
+    fn error(move e: CopError) {
+        dirty.set(true)
+        Shared.with_mutex(state) { mut s => s.errors.push(e.clone()) }
+    }
+    fn error_at_end(move e: CopError) {
+        dirty.set(true)
+        Shared.with_mutex(state) { mut s => s.errors.push(CopError { at_end: true, ..e.clone() }) }
+    }
+    fn correction(move c: CorrectionOnly) {
+        dirty.set(true)
+        Shared.with_mutex(state) { mut s => s.corrections.push(c.clone()) }
+    }
+    fn drain() -> (Vec<CopError>, Vec<CorrectionOnly>) {
+        if !dirty.get() { return ([], []) }
+        dirty.set(false)
+        Shared.with_mutex(state) { mut s => (std.mem.replace(mut s.errors, []), std.mem.replace(mut s.corrections, [])) }
+    }
+    fn force_abort() -> Option<Option<u64>> { Shared.with_mutex(state) { mut s => s.force_abort } }
+    fn set_force_abort(at: Option<u64>) { Shared.with_mutex(state) { mut s => { s.force_abort = .Some(at) } } }
+    fn next_file() {
+        dirty.set(false)
+        Shared.with_mutex(state) { mut s =>
+            s.errors = []
+            s.corrections = []
+            s.force_abort = .None
+        }
+    }
 }
 
 /// Upstream's `Base#correct(range) { |corrector| ... }` outside
@@ -122,7 +169,10 @@ pub fn FileContext.nodes(self_: FileContext) -> rn.cops.nodes.NodeIndex { rn.cop
 
 /// The file's tokens as upstream's cops see them (Parser gem types and texts,
 /// upstream's order). See `docs/tokens.md`.
-pub fn FileContext.tokens(self_: FileContext) -> view rn.tokens.Tokens { self_.token_list }
+pub fn FileContext.tokens(self_: FileContext) -> view rn.tokens.Tokens {
+    if !self_.token_list.built { rs.panic<()>("a cop reads the tokens of a file lexed for no cop: its COP needs `tokens: true`") }
+    self_.token_list
+}
 
 /// The Parser-shaped tree of the `VariableForce` cops.
 pub fn FileContext.variable_force_tree(self_: FileContext) -> view rn.cops.mixins.variable_force.Tree { self_.force_tree }
@@ -147,10 +197,21 @@ pub struct Cop {
     native: Option<NativeCop>
     /// Shown in `COPS.md`: diffs, caveats, links.
     notes: str
+    /// The cop reads [FileContext.tokens], directly or through a shared
+    /// helper: the runner lexes a file only for such cops.
+    tokens: bool = false
 }
 
 /// A cop with no native implementation.
 pub const Cop.BRIDGE: Cop = Cop { status: .Bridge, native: .None, notes: "" }
+
+/// Whether `name` is a native cop that reads the file's tokens.
+pub fn reads_tokens(name: str) -> bool {
+    match rs.seq.binary_search_by(ALL, { c => c.0.cmp(name) }) {
+        .Ok(i) => ALL[i].1.tokens
+        .Err(_) => false
+    }
+}
 
 /// The native implementation of `name`, if any.
 pub fn find(name: str) -> Option<NativeCop> {
