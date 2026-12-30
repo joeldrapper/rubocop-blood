@@ -1,0 +1,286 @@
+/// The shape of Parser's tree, for `NilReceiverChecker`: it walks from a node to
+/// its parents and earlier siblings, which Prism's tree has others of.
+namespace rn.cops.lint_redundant_safe_navigation.parser_tree
+
+/// A Parser node, as far as the checker tells them apart.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A `send` or `csend`. The receiver is the first child.
+    Send { is_safe: bool, has_receiver: bool }
+    Block { body: Option<u64> }
+    /// Not a `kwbegin`, which is [Other].
+    Begin
+    /// The condition is the first child.
+    If { is_unless: bool, is_elsif: bool, else_branch: Option<u64> }
+    /// A `case`, not a `case_match`.
+    Case { has_subject: bool }
+    When { conditions: u64 }
+    /// `and` or `or`
+    Logic
+    Pair
+    /// An assignment of one variable or constant. The value is the last child.
+    Assignment { has_value: bool }
+    /// A `def`, `class`, `module` or `class <<`.
+    Scope
+    Resbody
+    Ensure { body: Option<u64> }
+    Other
+}
+
+pub struct ParserNode {
+    kind: Kind
+    /// The index of the Prism node it comes from.
+    id: u32
+    /// Whether it is all of that node, not the call of a block or a node that
+    /// only Parser has.
+    is_whole: bool
+    parent: Option<u64>
+    children: Vec<u64>
+}
+
+pub struct ParserTree {
+    nodes: Vec<ParserNode>
+    /// The receivers of the `csend`s, by the index of the Prism node.
+    safe_receivers: Map<u32, u64>
+}
+
+pub fn ParserTree.of(file: rn.cops.FileContext) -> ParserTree {
+    let tree = ParserTree { nodes: [], safe_receivers: Map.new() }
+    if file.parse.node().as_program_node() is .Some(program) { let _ = tree.add(program.statements().as_node()) }
+    move tree
+}
+
+/// The Prism node that node `i` comes from.
+pub fn ParserTree.prism(tree: ParserTree, file: rn.cops.FileContext, i: u64) -> prism.Node { file.nodes().node(tree.nodes[i].id) }
+
+/// Parser's `==`
+pub fn ParserTree.are_equal(tree: ParserTree, file: rn.cops.FileContext, a: u64, b: u64) -> bool needs { std.sys.Env } {
+    if a == b { return true }
+    if !tree.nodes[a].is_whole || !tree.nodes[b].is_whole { return false }
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.body_sexp(.Some(tree.prism(file, a))) == eq.body_sexp(.Some(tree.prism(file, b)))
+}
+
+/// `else_branch?`
+pub fn ParserTree.is_else_branch(tree: ParserTree, file: rn.cops.FileContext, i: u64) -> bool needs { std.sys.Env } {
+    tree.nodes[i].parent is .Some(parent) && tree.nodes[parent].kind is .If { else_branch: .Some(branch), .. } && tree.are_equal(file, branch, i)
+}
+
+priv fn ParserTree.push(mut tree: ParserTree, kind: Kind, node: prism.Node, is_whole: bool, move children: Vec<u64>) -> u64 {
+    let i = tree.nodes.len()
+    for child in children { tree.nodes[child].parent = .Some(i) }
+    tree.nodes.push(ParserNode { kind, id: node.index(), is_whole, parent: .None, children: move children })
+    i
+}
+
+/// Adds what Parser makes of `node`, if anything.
+priv fn ParserTree.add(mut tree: ParserTree, node: prism.Node) -> Option<u64> {
+    let parts = children(node)
+    let kind: Kind = match node.kind() {
+        .StatementsNode => {
+            if parts.is_empty() { return .None }
+            if parts.len() == 1 { return tree.add(parts[0]) }
+            .Begin
+        }
+        .ParenthesesNode => {
+            // Its statements are its own children.
+            if parts.len() == 1 && parts[0].kind() == .StatementsNode { parts = children(parts[0]) }
+            .Begin
+        }
+        .EmbeddedStatementsNode => {
+            if parts.len() == 1 { parts = children(parts[0]) }
+            .Begin
+        }
+        .ElseNode | .EmbeddedVariableNode | .ImplicitNode | .ShareableConstantNode => return if parts.is_empty() { .None } else { tree.add(parts[0]) }
+        .CallNode => return .Some(tree.add_call(node))
+        .SuperNode | .ForwardingSuperNode => return .Some(tree.add_super(node))
+        .LambdaNode => return .Some(tree.add_block(node, node, tree.push(.Other, node, false, [])))
+        .BeginNode => return tree.add_begin(node)
+        .RescueModifierNode => {
+            let expression = tree.add(parts[0])
+            let handler = tree.push(.Resbody, node, false, tree.add_all(parts[1..]))
+            return .Some(tree.push(.Other, node, true, join(expression, .Some(handler))))
+        }
+        .IfNode | .UnlessNode => return .Some(tree.add_if(node))
+        .CaseNode => .Case { has_subject: node.as_case_node() is .Some(statement) && statement.predicate().is_some() }
+        .WhenNode => .When { conditions: if node.as_when_node() is .Some(branch) { branch.conditions().len() } else { 0 } }
+        .InNode => return .Some(tree.add_in(node))
+        .AndNode | .OrNode => .Logic
+        .AssocNode => .Pair
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode => .Assignment { has_value: true }
+        .ConstantPathWriteNode => {
+            // The target's namespace, then the value.
+            parts = children(parts[0])
+            if node.as_constant_path_write_node() is .Some(write) { parts.push(write.value()) }
+            .Assignment { has_value: true }
+        }
+        .LocalVariableTargetNode | .InstanceVariableTargetNode | .ClassVariableTargetNode | .GlobalVariableTargetNode | .ConstantTargetNode => .Assignment { has_value: false }
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => {
+            let target = tree.add_target(node, parts[..parts.len() - 1])
+            return .Some(tree.push(.Other, node, true, join(.Some(target), tree.add(parts[parts.len() - 1]))))
+        }
+        .CallTargetNode | .IndexTargetNode => return .Some(tree.add_target(node, parts))
+        .MultiWriteNode => {
+            let targets = tree.push(.Other, node, false, tree.add_all(parts[..parts.len() - 1]))
+            return .Some(tree.push(.Other, node, true, join(.Some(targets), tree.add(parts[parts.len() - 1]))))
+        }
+        .MatchWriteNode => {
+            // The operands of its call.
+            parts = children(parts[0])
+            .Other
+        }
+        .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode => .Scope
+        .RescueNode => return .Some(tree.add_rescue(node))
+        _ => .Other
+    }
+    .Some(tree.push(kind, node, true, tree.add_all(parts)))
+}
+
+/// The nodes right below `node`.
+priv fn children(node: prism.Node) -> Vec<prism.Node> {
+    let list: Vec<prism.Node> = []
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        list.push(child)
+        at = child.end()
+    }
+    move list
+}
+
+/// Adds nodes. Those that Parser has no node for are replaced by their children.
+priv fn ParserTree.add_all(mut tree: ParserTree, parts: [prism.Node]) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for part in parts {
+        match part.kind() {
+            .ArgumentsNode => { for argument in children(part) { if tree.add(argument) is .Some(i) { list.push(i) } } }
+            .ImplicitRestNode => {}
+            _ => { if tree.add(part) is .Some(i) { list.push(i) } }
+        }
+    }
+    move list
+}
+
+priv fn join(a: Option<u64>, b: Option<u64>) -> Vec<u64> {
+    let list: Vec<u64> = []
+    if a is .Some(i) { list.push(i) }
+    if b is .Some(i) { list.push(i) }
+    move list
+}
+
+priv fn ParserTree.add_send(mut tree: ParserTree, node: prism.Node, is_whole: bool, is_safe: bool, has_receiver: bool, parts: [prism.Node]) -> u64 {
+    let list = tree.add_all(parts)
+    if is_safe && has_receiver { tree.safe_receivers.insert(node.index(), list[0]) }
+    tree.push(.Send { is_safe, has_receiver }, node, is_whole, move list)
+}
+
+priv fn ParserTree.add_call(mut tree: ParserTree, node: prism.Node) -> u64 {
+    let parts = children(node)
+    let is_safe = node.as_call_node() is .Some(call) && call.is_safe_navigation()
+    let has_receiver = node.as_call_node() is .Some(call) && call.receiver().is_some()
+    if parts.is_empty() || parts[parts.len() - 1].kind() != .BlockNode { return tree.add_send(node, true, is_safe, has_receiver, parts) }
+    let send = tree.add_send(node, false, is_safe, has_receiver, parts[..parts.len() - 1])
+    tree.add_block(node, parts[parts.len() - 1], send)
+}
+
+priv fn ParserTree.add_super(mut tree: ParserTree, node: prism.Node) -> u64 {
+    let parts = children(node)
+    if parts.is_empty() || parts[parts.len() - 1].kind() != .BlockNode { return tree.push(.Other, node, true, tree.add_all(parts)) }
+    let send = tree.push(.Other, node, false, tree.add_all(parts[..parts.len() - 1]))
+    tree.add_block(node, parts[parts.len() - 1], send)
+}
+
+/// The `block` of `node`, whose parameters and body are in `block`.
+priv fn ParserTree.add_block(mut tree: ParserTree, node: prism.Node, block: prism.Node, send: u64) -> u64 {
+    let (parameters, body) = block_parts(block)
+    let list: Vec<u64> = [send]
+    if parameters is .Some(part) && tree.add(part) is .Some(i) { list.push(i) }
+    let body: Option<u64> = if body is .Some(part) { tree.add(part) } else { .None }
+    if body is .Some(i) { list.push(i) }
+    tree.push(.Block { body }, node, true, move list)
+}
+
+/// The parameters and the body of a `BlockNode` or `LambdaNode`.
+pub fn block_parts(node: prism.Node) -> (Option<prism.Node>, Option<prism.Node>) {
+    if node.as_block_node() is .Some(block) { return (block.parameters(), block.body()) }
+    if node.as_lambda_node() is .Some(lambda) { return (lambda.parameters(), lambda.body()) }
+    (.None, .None)
+}
+
+/// The target of an assignment to an attribute or an element.
+priv fn ParserTree.add_target(mut tree: ParserTree, node: prism.Node, parts: [prism.Node]) -> u64 {
+    let is_safe = rn.cops.lint_redundant_safe_navigation.safe_navigation(node).is_some()
+    tree.add_send(node, false, is_safe, !parts.is_empty(), parts)
+}
+
+priv fn ParserTree.add_if(mut tree: ParserTree, node: prism.Node) -> u64 {
+    let (condition, body, next): (prism.Node, Option<prism.StatementsNode>, Option<prism.Node>) = if node.as_if_node() is .Some(statement) {
+        (statement.predicate(), statement.statements(), statement.subsequent())
+    } else if node.as_unless_node() is .Some(statement) {
+        (statement.predicate(), statement.statements(), if statement.else_clause() is .Some(clause) { .Some(clause.as_node()) } else { .None })
+    } else {
+        (node, .None, .None)
+    }
+    let is_unless = node.kind() == .UnlessNode
+    let is_elsif = node.as_if_node() is .Some(statement) && statement.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    let body: Option<prism.Node> = if body is .Some(statements) { .Some(statements.as_node()) } else { .None }
+    let list: Vec<u64> = []
+    if tree.add(condition) is .Some(i) { list.push(i) }
+    if (if is_unless { next } else { body }) is .Some(part) && tree.add(part) is .Some(i) { list.push(i) }
+    let else_branch: Option<u64> = if (if is_unless { body } else { next }) is .Some(part) { tree.add(part) } else { .None }
+    if else_branch is .Some(i) { list.push(i) }
+    tree.push(.If { is_unless, is_elsif, else_branch }, node, true, move list)
+}
+
+/// `(in_pattern pattern (if_guard condition) body)`. Prism has the pattern in the
+/// guard, after the condition.
+priv fn ParserTree.add_in(mut tree: ParserTree, node: prism.Node) -> u64 {
+    let parts = children(node)
+    let list: Vec<u64> = []
+    if parts[0].kind() == .IfNode || parts[0].kind() == .UnlessNode {
+        let guard = children(parts[0])
+        list = tree.add_all(guard[1..])
+        list.push(tree.push(.Other, parts[0], false, tree.add_all(guard[..1])))
+    } else if tree.add(parts[0]) is .Some(i) {
+        list.push(i)
+    }
+    if parts.len() > 1 && tree.add(parts[1]) is .Some(i) { list.push(i) }
+    tree.push(.Other, node, true, move list)
+}
+
+/// A `kwbegin`, or the `rescue` or `ensure` of a method's or block's body.
+priv fn ParserTree.add_begin(mut tree: ParserTree, node: prism.Node) -> Option<u64> {
+    let begin = node.as_begin_node()?
+    let is_keyword = begin.begin_keyword_loc().is_some()
+    let has_rescue = begin.rescue_clause().is_some() || begin.else_clause().is_some()
+    let body: Option<prism.Node> = if begin.statements() is .Some(statements) { .Some(statements.as_node()) } else { .None }
+    if is_keyword && !has_rescue && begin.ensure_clause().is_none() { return .Some(tree.push(.Other, node, true, if body is .Some(statements) { tree.add_all(children(statements)) } else { [] })) }
+    let inner: Option<u64> = if body is .Some(statements) { tree.add(statements) } else { .None }
+    if has_rescue {
+        let list = join(inner, .None)
+        let clause = begin.rescue_clause()
+        while clause is .Some(handler) {
+            list.push(tree.add_rescue(handler.as_node()))
+            clause = handler.subsequent()
+        }
+        if begin.else_clause() is .Some(clause) && tree.add(clause.as_node()) is .Some(i) { list.push(i) }
+        inner = .Some(tree.push(.Other, node, !is_keyword && begin.ensure_clause().is_none(), move list))
+    }
+    if begin.ensure_clause() is .Some(clause) {
+        let body: Option<u64> = if clause.statements() is .Some(statements) { tree.add(statements.as_node()) } else { .None }
+        inner = .Some(tree.push(.Ensure { body }, node, !is_keyword, join(inner, body)))
+    }
+    if is_keyword { .Some(tree.push(.Other, node, true, join(inner, .None))) } else { inner }
+}
+
+/// The `resbody` of one clause, without those after it.
+priv fn ParserTree.add_rescue(mut tree: ParserTree, node: prism.Node) -> u64 {
+    let list: Vec<u64> = []
+    if node.as_rescue_node() is .Some(clause) {
+        let exceptions = tree.add_all(clause.exceptions().iter())
+        if !exceptions.is_empty() { list.push(tree.push(.Other, node, false, move exceptions)) }
+        if clause.reference() is .Some(reference) && tree.add(reference) is .Some(i) { list.push(i) }
+        if clause.statements() is .Some(statements) && tree.add(statements.as_node()) is .Some(i) { list.push(i) }
+    }
+    tree.push(.Resbody, node, false, move list)
+}
