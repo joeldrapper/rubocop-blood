@@ -56,7 +56,7 @@ This is most of the work. Offenses alone are not enough:
   `Style/NumberedParametersLimit` and `Style/NumericLiterals` record a number
   for an offense, which they have at hand to build the message.
 - **Styles (at most 41 cops).** They call `correct_style_detected` for code
-  *without* an offense too, and return early nowhere we do. A cop's result is
+  *without* an offense too, where ours return as early as they can. A cop's result is
   the intersection of the styles each place allows; an empty one means
   `Enabled: false` or `Exclude`. Of the 120 cops with an `EnforcedStyle` the
   others record nothing and get an `Exclude`.
