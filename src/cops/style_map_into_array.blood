@@ -4,10 +4,25 @@ pub const COP_NAME: str = "Style/MapIntoArray"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleMapIntoArray), status: rn.cops.Status.Verified, notes: "on the shared VariableForce port, stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left); 0 diffs: spec corpus, real-world corpus own/default config (--only), PreferredMethods variants, -a/-A difftests, adversarial edge files at 2.6/2.7/3.4 (scopes, branches, loops, op-assign, masgn, rescue, patterns, tap/asgn paths, return value use, numbered/it blocks, CRLF, multibyte), binding(...) with childless Parser arguments" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct MapIntoArray {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMapIntoArray(Box.new(Configured { method: preferred_map(config)? })))
+}
+
+/// `new_method_name`: what `Style/CollectionMethods` prefers to `map`.
+priv fn preferred_map(config: rn.config.config.Config) -> Result<str, str> {
+    let .Some(options) = config.for_cop("Style/CollectionMethods") else { return .Ok("map") }
+    let .Some(preferred) = options.get("PreferredMethods") else { return .Ok("map") }
+    match preferred {
+        .Nil => .Ok("map")
+        .Hash(_) => match preferred.get("map") {
+            .None | .Some(.Nil) | .Some(.Bool(false)) => .Ok("map")
+            .Some(.Str(method)) => .Ok(method.clone())
+            .Some(other) => .Err("unsupported PreferredMethods map ${other.to_s()}")
+        }
+        _ => .Err("unsupported PreferredMethods ${preferred.to_s()}")
+    }
 }
 
 pub struct Configured {
@@ -15,364 +30,210 @@ pub struct Configured {
     method: str
 }
 
-pub fn MapIntoArray.name(self_: MapIntoArray) -> str from {} { COP_NAME }
-
-pub fn MapIntoArray.configure(self_: MapIntoArray, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // config.for_cop('Style/CollectionMethods').dig('PreferredMethods', 'map') || 'map'
-    let method = "map"
-    if (match config.for_cop("Style/CollectionMethods") { .Some(c) => c.get("PreferredMethods"), .None => Option<view rn.config.value.Value>.None }) is .Some(pm) {
-        match pm {
-            rn.config.value.Value.Nil => {}
-            rn.config.value.Value.Hash(h) => match rn.config.value.hget(h, "map") {
-                .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => {}
-                .Some(rn.config.value.Value.Str(s)) => { method = s.clone() }
-                .Some(v) => { return .Err("unsupported PreferredMethods map ${v.to_s()}") }
-            }
-            v => return .Err("unsupported PreferredMethods ${v.to_s()}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let force = file.variable_force()
+    let left = force.left_for(COP_NAME, file)
+    let offenses: Vec<rn.offense.Offense> = []
+    for block in 1..force.tree.len() {
+        if !force.tree.kind(block).is_block() { continue }
+        let .Some(mapping) = Mapping.of(force.tree, block) else { continue }
+        if left.is_empty() {
+            // The force stopped before this cop heard of any scope: upstream's
+            // `@scopes` is still nil.
+            let begin = force.tree.range(block).0
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(file.source, begin) + 1), column: .Some(rn.cops.util.column(file.source, begin)), class: "NoMethodError", message: "undefined method `lazy' for nil" })
+        } else if cop.check(file.source, force, left, mapping) is .Some(offense) {
+            offenses.push(move offense)
         }
     }
-    .Ok(rn.cops.ConfiguredCop.StyleMapIntoArray(Box.new(Configured { method })))
+    move offenses
 }
 
-pub fn MapIntoArray.native_autocorrect(self_: MapIntoArray) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let tree = file.variable_force_tree()
-    let own = rn.cops.mixins.variable_force.ForceRun.own(tree, COP_NAME, file)
-    check(file.source, tree, rn.cops.mixins.variable_force.ForceRun.pick(own, file), self_, Option.Some(file))
-}
-
-pub fn check(source: rn.source.SourceFile, tree: rn.cops.mixins.variable_force.Tree, run: rn.cops.mixins.variable_force.ForceRun, cfg: Configured, file: Option<view rn.cops.FileContext>) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    // Upstream's only hook, `after_leaving_scope`: `(@scopes ||= []) << scope`.
-    let vf = run.vf
-    // find_dest_var: `@scopes.lazy.filter_map { |s| s.variables[name] }`
-    // (the current variable of each name), then the one referenced by the
-    // `lvar`.
-    let by_ref: Map<u64, u64> = Map.new()
-    for scope_ in run.left {
-        for v in vf.scopes[scope_].variables {
-            for r in vf.variables[v].references { let _ = rs.get_or_insert(mut by_ref, r.node, v) }
-        }
+/// `on_block`.
+priv fn Configured.check(cop: Configured, source: rn.source.SourceFile, force: rn.cops.mixins.variable_force.VariableForce, left: [u64], mapping: Mapping) -> Option<rn.offense.Offense> {
+    let tree = force.tree
+    let destination = force.variables[destination_of(force, left, mapping.receiver)?]
+    let tap = empty_array_tap(tree, destination.declaration)
+    let assignment: Option<u64> = .None
+    // `offending_empty_array_tap?`: the block is all that the `tap` does.
+    if !(tap is .Some(outer) && tree.child(outer, 2) == .Some(mapping.block)) {
+        let node = closest_assignment(tree, destination, mapping.block)?
+        if !is_empty_array(tree, tree.value(node)?) || !is_only_for_mapping(tree, destination, node, mapping.block) { return .None }
+        assignment = .Some(node)
     }
-    let c = Checker { source, t: tree, vf, by_ref, cfg }
-    let out: Vec<rn.offense.Offense> = Vec.new()
-    for n in 0..tree.nodes.len() {
-        if !tree.ty(n).is_any_block() { continue }
-        if run.left.is_empty() && file is .Some(file) {
-            // The shared force stopped (`Lint/UselessAssignment`'s
-            // HookError) before this cop left any scope: `@scopes` is still
-            // nil, and `find_dest_var` raises for every each-with-push block.
-            if c.each_block_with_push(n).is_some() {
-                let begin = tree.range(n).0
-                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(source, begin) + 1), column: Option.Some(rn.cops.util.column(source, begin)), class: "NoMethodError", message: "undefined method `lazy' for nil" })
-            }
-            continue
-        }
-        if c.on_block(n) is .Some(o) { out.push(move o) }
+    let (begin, end) = tree.range(mapping.block)
+    let offense = rn.offense.Offense.new(COP_NAME, "Use `${cop.method}` instead of `each` to map elements into an array.", begin, end)
+    if is_value_used(tree, mapping.block) { return .Some(move offense) }
+    match cop.correction(source, tree, mapping, destination.name, tap, assignment) {
+        .Some(corrector) => .Some(offense.corrected_with(move corrector))
+        .None => .Some(move offense)
     }
-    out
 }
 
-pub struct Checker {
-    source: view rn.source.SourceFile
-    t: view rn.cops.mixins.variable_force.Tree
-    vf: view rn.cops.mixins.variable_force.VariableForce
-    by_ref: Map<u64, u64>
-    cfg: view Configured
-}
-
-/// The parts of a matched `each` block.
+/// `each_block_with_push?`: `source.each { destination << argument }`.
 @derive(Copy)
-pub struct Each {
+struct Mapping {
     block: u64
-    send: u64
+    each: u64
     push: u64
-    recv: u64
-    arg: u64
+    receiver: u64
+    argument: u64
 }
 
-pub fn Checker.prism(self_: Checker, n: u64) -> Option<prism.Node> { self_.t.prism(n) }
+priv fn Mapping.of(tree: rn.cops.mixins.variable_force.Tree, block: u64) -> Option<Mapping> {
+    let each = tree.child(block, 0)?
+    if tree.kind(each) != .Send || tree.name(each) != b"each" || tree.slots(each) != 2 { return .None }
+    if !(tree.kind(tree.parent(block)?) is .Begin | .Kwbegin | .Block) { return .None }
+    let source = tree.child(each, 0)?
+    if tree.prism(source) is .Some(node) && node.kind() == .SelfNode { return .None }
 
-pub fn Checker.on_block(self_: Checker, node: u64) -> Option<rn.offense.Offense> {
-    let t = self_.t
-    let m = (match self_.each_block_with_push(node) { .Some(t0_) => t0_, .None => return .None })
-    let v = (match self_.by_ref.get_cloned(m.recv) { .Some(t1_) => t1_, .None => return .None })
-    let var = self_.vf.variables[v]
-    let tap = self_.empty_array_tap(var.declaration_node)
-    // offending_empty_array_tap?
-    let asgn = if (match tap { .Some(tb) => match t.child(tb, 2) { .Some(rn.cops.mixins.variable_force.Child.Node(c)) => c == node, _ => false }, .None => false }) { Option<u64>.None } else {
-        // find_closest_assignment
-        let asgn = (match ({
-            let o4_: Option<u64> = .None
-            let v6_ = var.assignments
-            for i5_ in 0..v6_.len() {
-                let a = v6_[v6_.len() - 1 - i5_]
-                let x3_ = self_.vf.assignments[a].node
-                let a = x3_
-                if (t.range(a).1 < t.range(node).0) {
-                    o4_ = .Some(x3_)
-                    break
-                }
-            }
-            o4_
-        }) { .Some(t2_) => t2_, .None => return .None })
-        if !self_.empty_array_asgn(asgn) || !self_.dest_used_only_for_mapping(node, v, asgn) { return .None }
-        Option.Some(asgn)
-    }
-    let corrector = if self_.return_value_used(node) { Option<rn.corrector.Corrector>.None } else { rs.res.ok(self_.correct(m, v, tap, asgn)) }
-    let (begin, end) = t.range(node)
-    .Some(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Use `${self_.cfg.method}` instead of `each` to map elements into an array.", begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    let push = tree.child(block, 2)?
+    let name = tree.name(push)
+    if tree.kind(push) != .Send || tree.slots(push) != 3 || !(name == b"<<" || name == b"push" || name == b"append") { return .None }
+    let receiver = tree.child(push, 0)?
+    let argument = tree.child(push, 2)?
+    if tree.kind(receiver) != .Lvar || !is_suitable(tree, argument) { return .None }
+    .Some(Mapping { block, each, push, receiver, argument })
 }
 
-/// `each_block_with_push?`.
-pub fn Checker.each_block_with_push(self_: Checker, node: u64) -> Option<Each> {
-    let t = self_.t
-    let parent = (match t.parent(node) { .Some(t7_) => t7_, .None => return .None })
-    if !match (t.ty(parent)) {
-        rn.cops.mixins.variable_force.Type.Begin | rn.cops.mixins.variable_force.Type.Kwbegin | rn.cops.mixins.variable_force.Type.Block => true
-        _ => false
-    } { return .None }
-    // (send !{nil? self} :each)
-    let send = (match t.child_node(node, 0) { .Some(t8_) => t8_, .None => return .None })
-    if t.ty(send) != rn.cops.mixins.variable_force.Type.Send || t.nodes[send].name != b"each" || t.nodes[send].children.len() != 2 { return .None }
-    let r = (match t.child_node(send, 0) { .Some(t9_) => t9_, .None => return .None })
-    if match (self_.prism(r)) {
-        .Some(k10_) if k10_.kind() == prism.Kind.SelfNode => true
-        _ => false
-    } { return .None }
-    // (send (lvar _) {:<< :push :append} #suitable_argument_node?)
-    let push = (match t.child_node(node, 2) { .Some(t11_) => t11_, .None => return .None })
-    if t.ty(push) != rn.cops.mixins.variable_force.Type.Send || !match (t.nodes[push].name) {
-        k12_ if (k12_ == b"<<" || k12_ == b"push" || k12_ == b"append") => true
-        _ => false
-    } || t.nodes[push].children.len() != 3 { return .None }
-    let recv = (match t.child_node(push, 0) { .Some(t13_) => t13_, .None => return .None })
-    if t.ty(recv) != rn.cops.mixins.variable_force.Type.Lvar { return .None }
-    let arg = (match t.child_node(push, 2) { .Some(t14_) => t14_, .None => return .None })
-    if !self_.suitable_argument_node(arg) { return .None }
-    .Some(Each { block: node, send, push, recv, arg })
-}
-
-/// `!{splat forwarded-restarg forwarded-args (hash (forwarded-kwrestarg)) block-pass}`.
-pub fn Checker.suitable_argument_node(self_: Checker, arg: u64) -> bool {
-    let t = self_.t
-    match t.ty(arg) {
-        rn.cops.mixins.variable_force.Type.Splat | rn.cops.mixins.variable_force.Type.BlockPass => false
-        rn.cops.mixins.variable_force.Type.Hash => {
-            let kids: Vec<u64> = ({
-                let o16_: Vec<u64> = []
-                for x15_ in t.child_nodes(arg) { o16_.push(x15_) }
-                o16_
-            })
-            !(kids.len() == 1 && (match (match self_.prism(kids[0]) { .Some(p) => p.as_assoc_splat_node(), .None => Option<prism.AssocSplatNode>.None }) { .Some(s) => s.value().is_none(), .None => false }))
+/// `suitable_argument_node?`: not a splat, `...`, `**` or a block argument.
+priv fn is_suitable(tree: rn.cops.mixins.variable_force.Tree, argument: u64) -> bool {
+    match tree.kind(argument) {
+        .Splat | .BlockPass => false
+        .Hash => {
+            let is_forwarded = tree.slots(argument) == 1
+                && tree.child(argument, 0) is .Some(only)
+                && tree.prism(only) is .Some(node)
+                && node.as_assoc_splat_node() is .Some(splat)
+                && splat.value().is_none()
+            !is_forwarded
         }
-        _ => !match (self_.prism(arg)) {
-            .Some(k17_) if k17_.kind() == prism.Kind.ForwardingArgumentsNode => true
-            _ => false
-        }
+        _ => !(tree.prism(argument) is .Some(node) && node.kind() == .ForwardingArgumentsNode)
     }
 }
 
-/// `empty_array_tap`: `^^$(block (send (array) :tap) (args (arg _)) ...)`.
-pub fn Checker.empty_array_tap(self_: Checker, decl: u64) -> Option<u64> {
-    let t = self_.t
-    let gp = (match t.parent((match t.parent(decl) { .Some(t19_) => t19_, .None => return .None })) { .Some(t18_) => t18_, .None => return .None })
-    if t.ty(gp) != rn.cops.mixins.variable_force.Type.Block { return .None }
-    let send = (match t.child_node(gp, 0) { .Some(t20_) => t20_, .None => return .None })
-    if t.ty(send) != rn.cops.mixins.variable_force.Type.Send || t.nodes[send].name != b"tap" || t.nodes[send].children.len() != 2 { return .None }
-    let recv = (match t.child_node(send, 0) { .Some(t21_) => t21_, .None => return .None })
-    if t.ty(recv) != rn.cops.mixins.variable_force.Type.Array || !t.nodes[recv].children.is_empty() { return .None }
-    let args = (match t.child_node(gp, 1) { .Some(t22_) => t22_, .None => return .None })
-    if t.ty(args) != rn.cops.mixins.variable_force.Type.Args || t.nodes[args].children.len() != 1 { return .None }
-    let arg = (match t.child_node(args, 0) { .Some(t23_) => t23_, .None => return .None })
-    (if (t.ty(arg) == rn.cops.mixins.variable_force.Type.Arg) { Option.Some(gp) } else { Option<u64>.None })
-}
-
-/// `empty_array_asgn?`.
-pub fn Checker.empty_array_asgn(self_: Checker, asgn: u64) -> bool {
-    let t = self_.t
-    if t.ty(asgn) != rn.cops.mixins.variable_force.Type.Lvasgn { return false }
-    let .Some(value) = t.child_node(asgn, 1) else { return false }
-    match t.ty(value) {
-        rn.cops.mixins.variable_force.Type.Array => t.nodes[value].children.is_empty()
-        rn.cops.mixins.variable_force.Type.Send => (match (match self_.prism(value) { .Some(p) => p.as_call_node(), .None => Option<prism.CallNode>.None }) { .Some(c) => empty_array_call(c), .None => false })
-        _ => false
+/// `find_dest_var`: the variable that the `lvar` refers to.
+priv fn destination_of(force: rn.cops.mixins.variable_force.VariableForce, left: [u64], lvar: u64) -> Option<u64> {
+    let name = force.tree.name(lvar)
+    for scope_id in left {
+        for id in force.scopes[scope_id].variables {
+            if force.variables[id].name == name && force.variables[id].references.any({ r => r.node == lvar }) { return .Some(id) }
+        }
     }
+    .None
 }
 
-/// `dest_used_only_for_mapping?`.
-pub fn Checker.dest_used_only_for_mapping(self_: Checker, block: u64, v: u64, asgn: u64) -> bool {
-    let t = self_.t
-    let (ab, ae) = t.range(asgn)
-    let (bb, be) = t.range(block)
-    let (rb, re) = (std.num.min(ab, bb), std.num.max(ae, be))
-    let var = self_.vf.variables[v]
-    t.parent(asgn).is_some() && t.parent(asgn) == t.parent(block) && ({
-        let o25_: u64 = 0
-        for q26_ in var.references {
-            let r = q26_
-            if !(dest_used_only_for_mapping_inside(t, rb, re, r.node)) { continue }
-            o25_ += 1
-        }
-        o25_
-    }) == 1 && ({
-        let o28_: u64 = 0
-        for q29_ in var.assignments {
-            let a = q29_
-            if !(dest_used_only_for_mapping_inside(t, rb, re, self_.vf.assignments[a].node)) { continue }
-            o28_ += 1
-        }
-        o28_
-    }) == 1
+/// `empty_array_tap`: the `[].tap { |destination| ... }` that declares it.
+priv fn empty_array_tap(tree: rn.cops.mixins.variable_force.Tree, declaration: u64) -> Option<u64> {
+    let block = tree.parent(tree.parent(declaration)?)?
+    if tree.kind(block) != .Block { return .None }
+    let tap = tree.child(block, 0)?
+    if tree.kind(tap) != .Send || tree.name(tap) != b"tap" || tree.slots(tap) != 2 { return .None }
+    let array = tree.child(tap, 0)?
+    if tree.kind(array) != .Array || tree.slots(array) != 0 { return .None }
+    let arguments = tree.child(block, 1)?
+    if tree.kind(arguments) != .Args || tree.slots(arguments) != 1 || tree.kind(tree.child(arguments, 0)?) != .Arg { return .None }
+    .Some(block)
 }
+
+/// `find_closest_assignment`: the last one before the block.
+priv fn closest_assignment(tree: rn.cops.mixins.variable_force.Tree, variable: rn.cops.mixins.variable_force.Variable, block: u64) -> Option<u64> {
+    let at = variable.assignments.len()
+    while at > 0 {
+        at -= 1
+        let node = variable.assignments[at].node
+        if tree.range(node).1 < tree.range(block).0 { return if tree.kind(node) == .Lvasgn { .Some(node) } else { .None } }
+    }
+    .None
+}
+
+/// The values of `empty_array_asgn?`: `[]`, `Array[]`, `Array.new`,
+/// `Array.new([])` and `Array([])`.
+priv fn is_empty_array(tree: rn.cops.mixins.variable_force.Tree, value: u64) -> bool {
+    if tree.kind(value) == .Array { return tree.slots(value) == 0 }
+    if tree.kind(value) != .Send { return false }
+    let arguments = tree.slots(value) - 2
+    let takes_empty = arguments == 1 && tree.child(value, 2) is .Some(only) && tree.kind(only) == .Array && tree.slots(only) == 0
+    let name = tree.name(value)
+    let .Some(receiver) = tree.child(value, 0) else { return name == b"Array" && takes_empty }
+    if !(tree.prism(receiver) is .Some(node) && rn.shapes.is_global_const(node, [b"Array"])) { return false }
+    name == b"[]" && arguments == 0 || name == b"new" && (arguments == 0 || takes_empty)
+}
+
+/// `dest_used_only_for_mapping?`: assigned and referenced once each from the
+/// assignment through the block, which are siblings.
+priv fn is_only_for_mapping(tree: rn.cops.mixins.variable_force.Tree, variable: rn.cops.mixins.variable_force.Variable, assignment: u64, block: u64) -> bool {
+    if tree.parent(assignment) != tree.parent(block) { return false }
+    let begin = tree.range(assignment).0
+    let end = tree.range(block).1
+    let uses: u64 = 0
+    for reference in variable.references {
+        if is_within(tree.range(reference.node), begin, end) { uses += 1 }
+    }
+    let writes: u64 = 0
+    for other in variable.assignments {
+        if is_within(tree.range(other.node), begin, end) { writes += 1 }
+    }
+    uses == 1 && writes == 1
+}
+
+priv fn is_within(range: (u64, u64), begin: u64, end: u64) -> bool { range.0 >= begin && range.1 <= end }
 
 /// `return_value_used?`.
-pub fn Checker.return_value_used(self_: Checker, node: u64) -> bool {
-    let t = self_.t
-    let .Some(parent) = t.parent(node) else { return false }
-    match t.ty(parent) {
-        rn.cops.mixins.variable_force.Type.Begin | rn.cops.mixins.variable_force.Type.Kwbegin => {
-            self_.right_sibling(node).is_none() && self_.return_value_used(parent)
-        }
-        rn.cops.mixins.variable_force.Type.Def | rn.cops.mixins.variable_force.Type.Defs => {
-            let name = t.nodes[parent].name
-            let initialize = t.ty(parent) == rn.cops.mixins.variable_force.Type.Def && name == b"initialize"
-            let assignment = name.ends_with(b"=") && !match name {
-                k30_ if (k30_ == b"==" || k30_ == b"===" || k30_ == b"!=" || k30_ == b"<=" || k30_ == b">=") => true
-                _ => false
-            }
-            !(initialize || assignment)
-        }
-        rn.cops.mixins.variable_force.Type.Block | rn.cops.mixins.variable_force.Type.Numblock | rn.cops.mixins.variable_force.Type.Itblock => !(match t.child_node(parent, 0) { .Some(s) => match (t.nodes[s].name) {
-            k31_ if (k31_ == b"each" || k31_ == b"tap") => true
-            _ => false
-        }, .None => false })
-        rn.cops.mixins.variable_force.Type.For | rn.cops.mixins.variable_force.Type.Ensure => false
+priv fn is_value_used(tree: rn.cops.mixins.variable_force.Tree, node: u64) -> bool {
+    let .Some(parent) = tree.parent(node) else { return false }
+    let name = tree.name(parent)
+    match tree.kind(parent) {
+        .Begin | .Kwbegin => right_sibling(tree, node).is_none() && is_value_used(tree, parent)
+        // `void_context?`: `initialize` or a setter.
+        .Def if name == b"initialize" => false
+        .Def | .Defs => !name.ends_with(b"=") || name == b"==" || name == b"===" || name == b"!=" || name == b"<=" || name == b">="
+        .Block | .Numblock | .Itblock => !(tree.child(parent, 0) is .Some(call) && (tree.name(call) == b"each" || tree.name(call) == b"tap"))
+        .For | .Ensure => false
         _ => true
     }
 }
 
-/// `right_sibling` (a node, or `nil`).
-pub fn Checker.right_sibling(self_: Checker, node: u64) -> Option<rn.cops.mixins.variable_force.Child> {
-    let t = self_.t
-    let p = (match t.parent(node) { .Some(t32_) => t32_, .None => return .None })
-    let i = (match t.sibling_index(node) { .Some(t33_) => t33_, .None => return .None })
-    match t.child(p, i.to_i64() + 1) {
-        .None | .Some(rn.cops.mixins.variable_force.Child.Nil) => Option<rn.cops.mixins.variable_force.Child>.None
-        .Some(c) => Option.Some(c)
-    }
-}
+priv fn right_sibling(tree: rn.cops.mixins.variable_force.Tree, node: u64) -> Option<u64> { tree.child(tree.parent(node)?, tree.slot(node) + 1) }
 
-pub fn Checker.correct(self_: Checker, m: Each, v: u64, tap: Option<u64>, asgn: Option<u64>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
-    let t = self_.t
-    let src = self_.source.raw
-    let k = rn.corrector.Corrector.new(src.len())
-    let (bb, be) = t.range(m.block)
-    let (sb, se) = (t.nodes[m.send].name_loc ?? t.range(m.send))
-    (match k.replace(sb, se, self_.cfg.method) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) })
-    if tap is .Some(tb) {
-        // remove_tap
-        (match k.remove(t.range(tb).0, bb) { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) })
-        if self_.block_end(tb) is .Some((eb, ee)) {
-            (match k.remove(space_left(src, eb), ee) { .Ok(t37_) => t37_, .Err(e_) => return .Err(e_) })
-        }
-    } else if asgn is .Some(a) {
-        // remove_assignment
-        let (ab, ae) = t.range(a)
-        let ae = space_right(src, ae, true)
-        let ae = space_right(src, ae, false)
-        (match k.remove(ab, ae) { .Ok(t38_) => t38_, .Err(e_) => return .Err(e_) })
+/// The correction, given the `tap` block around the mapping, or else the
+/// assignment before it.
+priv fn Configured.correction(cop: Configured, source: rn.source.SourceFile, tree: rn.cops.mixins.variable_force.Tree, mapping: Mapping, name: [u8], tap: Option<u64>, assignment: Option<u64>) -> Option<rn.corrector.Corrector> {
+    let src = source.raw[..]
+    let corrector = rn.corrector.Corrector.new(src.len())
+    let block = tree.range(mapping.block)
+    let selector = tree.name_range(mapping.each)?
+    corrector.replace(selector.0, selector.1, cop.method).ok()?
+    if tap is .Some(outer) {
+        // `remove_tap`
+        let (begin, end) = tree.range(outer)
+        let closing = if src[end - 1] == '}' { end - 1 } else { end - 3 }
+        corrector.remove(begin, block.0).ok()?
+        corrector.remove(rn.cops.util.range_help.space_left(src, closing), end).ok()?
+    } else if assignment is .Some(node) {
+        // `remove_assignment`
+        let (begin, end) = tree.range(node)
+        end = rn.cops.util.range_help.space_right(src, end, true)
+        end = rn.cops.util.range_help.space_right(src, end, false)
+        corrector.remove(begin, end).ok()?
     }
-    // correct_push_node
-    let (pb, pe) = t.range(m.push)
-    let (gb, ge) = t.range(m.arg)
-    if match t.prism(m.arg) {
-        .Some(k39_) if k39_.kind() == prism.Kind.KeywordHashNode => true
-        _ => false
-    } {
-        (match k.wrap(gb, ge, "{ ", " }") { .Ok(t40_) => t40_, .Err(e_) => return .Err(e_) })
+
+    // `correct_push_node`
+    let push = tree.range(mapping.push)
+    let argument = tree.range(mapping.argument)
+    if tree.prism(mapping.argument) is .Some(node) && node.kind() == .KeywordHashNode { corrector.wrap(argument.0, argument.1, "{ ", " }").ok()? }
+    corrector.remove(push.0, argument.0).ok()?
+    corrector.remove(argument.1, push.1).ok()?
+
+    // `correct_return_value_handling`
+    if right_sibling(tree, mapping.block) is .Some(next) && tree.kind(next) == .Lvar && tree.name(next) == name {
+        let (begin, end) = tree.range(next)
+        corrector.remove(rn.cops.util.range_help.space_left(src, begin), end).ok()?
     }
-    (match k.remove(pb, gb) { .Ok(t41_) => t41_, .Err(e_) => return .Err(e_) })
-    (match k.remove(ge, pe) { .Ok(t42_) => t42_, .Err(e_) => return .Err(e_) })
-    // correct_return_value_handling
-    let name = self_.vf.variables[v].name
-    if self_.right_sibling(m.block) is .Some(rn.cops.mixins.variable_force.Child.Node(next)) && t.ty(next) == rn.cops.mixins.variable_force.Type.Lvar && t.nodes[next].name == name {
-        let (nb, ne) = t.range(next)
-        (match k.remove(space_left(src, nb), ne) { .Ok(t43_) => t43_, .Err(e_) => return .Err(e_) })
-    }
-    let (rb, re) = t.range(m.recv)
-    let text: Vec<u8> = Vec.new()
-    self_.source.buffer_bytes(rb, re, mut text)
-    rs.bytes.extend(mut text, b" = ")
-    (match k.insert_before(bb, be, text) { .Ok(t44_) => t44_, .Err(e_) => return .Err(e_) })
-    .Ok(move k)
-}
-
-/// `block_node.loc.end` of a literal block.
-pub fn Checker.block_end(self_: Checker, block: u64) -> Option<(u64, u64)> {
-    let send = (match self_.t.child_node(block, 0) { .Some(t45_) => t45_, .None => return .None })
-    let call = (match (match self_.prism(send) { .Some(t47_) => t47_, .None => return .None }).as_call_node() { .Some(t46_) => t46_, .None => return .None })
-    let lit = (match (match call.block() { .Some(t49_) => t49_, .None => return .None }).as_block_node() { .Some(t48_) => t48_, .None => return .None })
-    let l = lit.closing_loc()
-    .Some((l.start(), l.end()))
-}
-
-/// `empty_array_asgn?`'s `send` values: `Array[]`, `Array.new`,
-/// `Array.new([])`, `Array([])` (`Array` or `::Array`).
-pub fn empty_array_call(call: prism.CallNode) -> bool {
-    if call.is_safe_navigation() || call.block().is_some() { return false }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o51_: Vec<prism.Node> = []
-        for x50_ in a.arguments().iter() { o51_.push(x50_) }
-        o51_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    match call.receiver() {
-        .Some(r) => {
-            if !rn.shapes.is_global_const(r, [b"Array"]) { return false }
-            match call.name().as_slice() {
-                k52_ if k52_ == b"[]" => args.is_empty()
-                k53_ if k53_ == b"new" => args.is_empty() || (args.len() == 1 && empty_array_call_empty_arr(args[0]))
-                _ => false
-            }
-        }
-        .None => call.name().as_slice() == b"Array" && args.len() == 1 && empty_array_call_empty_arr(args[0])
-    }
-}
-
-/// `range_with_surrounding_space(side: :right)` end: spaces and tabs, then
-/// newlines when `newlines` (a CRLF is one newline of the buffer).
-pub fn space_right(s: [u8], e: u64, newlines: bool) -> u64 {
-    let e = e
-    while e < s.len() && match (s[e]) {
-        ' ' | '\t' => true
-        _ => false
-    } { e += 1 }
-    if !newlines { return e }
-    loop {
-        if rs.seq.get(s, e) == Option.Some('\n') { e += 1 } else if rs.seq.get(s, e) == Option.Some('\r') && rs.seq.get(s, e + 1) == Option.Some('\n') { e += 2 } else { return e }
-    }
-}
-
-/// `range_with_surrounding_space(side: :left)` begin: spaces and tabs,
-/// then newlines.
-pub fn space_left(s: [u8], b: u64) -> u64 {
-    let b = b
-    while b > 0 && match (s[b - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { b -= 1 }
-    while b > 0 && s[b - 1] == '\n' {
-        b -= 1
-        if b > 0 && s[b - 1] == '\r' { b -= 1 }
-    }
-    b
-}
-
-pub fn dest_used_only_for_mapping_inside(t: rn.cops.mixins.variable_force.Tree, rb: u64, re: u64, n: u64) -> bool {
-    let (b, e) = t.range(n)
-    b >= rb && e <= re
-}
-
-pub fn empty_array_call_empty_arr(n: prism.Node) -> bool {
-    (match n.as_array_node() { .Some(a) => a.elements().first().is_none(), .None => false })
+    let receiver = tree.range(mapping.receiver)
+    let target: Vec<u8> = []
+    source.buffer_bytes(receiver.0, receiver.1, mut target)
+    target.push_bytes(b" = ")
+    corrector.insert_before(block.0, block.1, target).ok()?
+    .Some(move corrector)
 }
