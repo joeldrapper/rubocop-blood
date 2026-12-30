@@ -349,6 +349,8 @@ priv fn Run.inspect_planned(run: Run, store: view rn.config.loader.ConfigStore, 
 /// What a worker task sends.
 priv enum Message {
     Report { at: u64, report: rn.runner.report.FileReport }
+    /// A file that nests too deeply for its stack.
+    TooDeep(u64)
     /// Its last message.
     Done(rn.runner.profile.Profile)
 }
@@ -371,7 +373,8 @@ priv struct Queue {
 }
 
 /// Inspects the files on worker tasks, and gives the reports to `emitter` in
-/// order.
+/// order. The files that nest too deeply for a task are inspected here, on the
+/// thread with a large stack.
 priv fn inspect_files(context: rn.runner.inspect.RunContext, files: [str], plan_of: [u64], store: rn.config.loader.ConfigStore, mut emitter: rn.runner.emit.Emitter, mut inspected: Inspected) needs { rn.runner.Running } {
     let next = std.sync.Atomic.new(0u64)
     let stopped = std.sync.Atomic.new(false)
@@ -384,24 +387,27 @@ priv fn inspect_files(context: rn.runner.inspect.RunContext, files: [str], plan_
         let waiting: Map<u64, rn.runner.report.FileReport> = Map.new()
         let turn: u64 = 0
         let working = inspected.threads
+        let own = rn.runner.inspect.Worker.new(queue.mode)
+        own.takes_deep = true
         while working > 0 {
             let .Ok(message) = try messages.recv() else { break }
             match move message {
                 .Done(profile) => {
                     inspected.profile.merge(move profile)
                     working -= 1
+                    continue
                 }
-                .Report { at, report } => {
-                    if !emitter.going { continue }
-                    waiting.insert(at, move report)
-                    while emitter.going && waiting.remove(turn) is .Some(ready) {
-                        emitter.going = emitter.take(files[turn], move ready, store)
-                        turn += 1
-                    }
-                    if !emitter.going { stopped.store(true, .Relaxed) }
-                }
+                .Report { at, report } => waiting.insert(at, move report)
+                .TooDeep(at) => { if emitter.going { waiting.insert(at, inspect(context, mut own, queue, at, false)) } }
             }
+            while emitter.going && waiting.remove(turn) is .Some(ready) {
+                emitter.going = emitter.take(files[turn], move ready, store)
+                turn += 1
+            }
+            if !emitter.going { stopped.store(true, .Relaxed) }
         }
+        let rn.runner.inspect.Worker { profile, .. } = move own
+        inspected.profile.merge(move profile)
         for task in move tasks { std.tasks.Task.join_ok(move task) }
     }
     std.sync.Channel.release(move messages)
@@ -425,11 +431,11 @@ priv fn work(context: rn.runner.inspect.RunContext, queue: Queue, messages: std.
                 at = last
             }
             if put_back.is_some() { context.pool.retry_deferred() }
-            let start = worker.profile.start()
-            let report = rn.runner.inspect.inspect_file(context, mut worker, queue.files[at], context.plans[queue.plan_of[at]], may_defer)
-            worker.profile.charge(rn.runner.profile.FILE_TOTAL, start)
+            let report = inspect(context, mut worker, queue, at, may_defer)
             if report.deferred {
                 queue.deferred.with { mut waiting => waiting.push(at) }
+            } else if report.too_deep {
+                let _ = messages.send(.TooDeep(at))
             } else {
                 let _ = messages.send(.Report { at, report: move report })
             }
@@ -437,6 +443,14 @@ priv fn work(context: rn.runner.inspect.RunContext, queue: Queue, messages: std.
     }
     let rn.runner.inspect.Worker { profile, .. } = move worker
     let _ = messages.send(.Done(move profile))
+}
+
+/// Inspects the file `at`.
+priv fn inspect(context: rn.runner.inspect.RunContext, mut worker: rn.runner.inspect.Worker, queue: Queue, at: u64, may_defer: bool) -> rn.runner.report.FileReport needs { rn.runner.Inspecting } {
+    let start = worker.profile.start()
+    let report = rn.runner.inspect.inspect_file(context, mut worker, queue.files[at], context.plans[queue.plan_of[at]], may_defer)
+    worker.profile.charge(rn.runner.profile.FILE_TOTAL, start)
+    report
 }
 
 priv fn Queue.take_deferred(queue: Queue) -> Option<u64> { queue.deferred.with { mut waiting => waiting.try_remove(0) } }

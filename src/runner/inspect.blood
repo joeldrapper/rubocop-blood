@@ -72,14 +72,25 @@ pub fn RunContext.printed(context: RunContext) -> rn.runner.report.Printed { rn.
 pub struct Worker {
     profile: rn.runner.profile.Profile
     registered: rn.runner.bridged.Registered = rn.runner.bridged.Registered {}
+    /// Whether its stack is large enough for deeply nested files.
+    takes_deep: bool = false
 }
 
 pub fn Worker.new(mode: rn.runner.profile.Mode) -> Worker { Worker { profile: rn.runner.profile.Profile.new(mode) } }
 
+/// How many levels of Parser nodes upstream takes before Ruby's stack
+/// overflows (3.4.13, with the default stack size): in `Node#complete!`, which
+/// it calls on every file it has parsed, and in `VariableForce`, which most runs
+/// have a cop for. Fewer in `VariableForce` where they are scopes, 1,372 at the
+/// least; those files get their offenses here.
+const DEEPEST: u32 = 2901
+const DEEPEST_IN_FORCE: u32 = 1836
+
 /// Inspects one file. With `may_defer`, a file that needs a Ruby worker
 /// while none is free comes back `deferred` instead of waiting for one, so
 /// the thread can inspect native files while workers boot or are busy; the
-/// runner inspects it again at the end, without `may_defer`.
+/// runner inspects it again at the end, without `may_defer`. One that nests too
+/// deeply for a worker without `takes_deep` comes back `too_deep`.
 pub fn inspect_file(context: RunContext, mut worker: Worker, path: str, plan: rn.runner.selection.ConfigPlan, may_defer: bool) -> rn.runner.report.FileReport needs { rn.runner.Inspecting } {
     let printed = context.printed()
     if context.debug { printed.stdout.push("Scanning ${rn.runner.report.shown_path(path)}\n") }
@@ -272,6 +283,7 @@ priv fn Inspection.pass(inspection: Inspection, mut worker: Worker, source: rn.s
     // `yield` (`.builder`, `.rabl`) or `break` is no error.
     let parse_start = worker.profile.start()
     let tree = prism.parse_with_tokens(source.raw, prism.Options.default().partial_script(true).like_parser(plan.whitequark).build(), plan.reads_tokens)
+    source.add_buffer(mut tree)
     worker.profile.charge("(Prism parse)", parse_start)
     let reading = Reading {
         decodable: source.encoding_error().is_none(),
@@ -297,6 +309,19 @@ priv fn Inspection.pass(inspection: Inspection, mut worker: Worker, source: rn.s
     let directives = lent(own_directives)
 
     let team = inspection.team(directives)
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    if nodes.is_deep() {
+        let has_force = reading.parsed && team.any({ member => member.cop.joining })
+        if nodes.parser_depth(false) > DEEPEST || has_force && nodes.parser_depth(true) > DEEPEST_IN_FORCE {
+            report.fatal = .Some(rn.runner.fatal.Fatal.stack_overflow())
+            return .None
+        }
+        // As with `deferred`, only on the first pass.
+        if !worker.takes_deep && with_redundant && earlier.is_empty() {
+            report.too_deep = true
+            return .None
+        }
+    }
     let split = inspection.split(team, source, reading.is_native())
     let syntax = Syntax {}
     if !split.bridged.is_empty() {
