@@ -116,7 +116,7 @@ priv fn Checker.on_send(checker: Checker, call: prism.CallNode) -> Result<Option
     if on_kernel && args.len() == 1 {
         let value = args[0]
         let literal = checker.type_of(value) == .Str || is_dstr(value) || rn.shapes.is_const(value) || value.kind() == .SourceEncodingNode
-        if literal && !checker.has_format_sequence(value) {
+        if literal && !checker.has_format_sequence(value)? {
             // A binary source's text is `ASCII-8BIT`, which the UTF-8 regexp of
             // `escape_control_chars` refuses once it is not ASCII.
             if checker.source.encoding().is_binary() && !std.bytes.is_ascii(value.location().as_slice()) {
@@ -172,9 +172,18 @@ priv fn offense(call: prism.CallNode, method: str, move replacement: Vec<u8>, es
 }
 
 /// `string_with_format_sequence?`.
-priv fn Checker.has_format_sequence(checker: Checker, node: prism.Node) -> bool needs { prism.C } {
-    let .Some(string) = checker.static_string(node) else { return false }
-    !rn.cops.style_format_string_token.format_string.FormatString.new(string).format_sequences().is_empty()
+priv fn Checker.has_format_sequence(checker: Checker, node: prism.Node) -> Result<bool, rb.Crash> needs { prism.C } {
+    let .Some(string) = checker.static_string(node) else { return .Ok(false) }
+    checker.check_scan(node, string)?
+    .Ok(!rn.cops.style_format_string_token.format_string.FormatString.new(string).format_sequences().is_empty())
+}
+
+/// `String#scan` raises on broken UTF-8, which a `"\xE9"` is outside a binary
+/// source.
+priv fn Checker.check_scan(checker: Checker, node: prism.Node, string: [u8]) -> Result<(), rb.Crash> {
+    let binary = checker.source.encoding().is_binary() && !checker.is_forced_utf8(node)
+    if binary || std.bytes.is_valid_utf8(string) { return .Ok(()) }
+    .Err(rb.Crash.new("ArgumentError", "invalid byte sequence in UTF-8"))
 }
 
 /// `static_string_value`: a `str`'s value, or the joined values of a `dstr`'s
@@ -187,7 +196,13 @@ priv fn Checker.static_string(checker: Checker, node: prism.Node) -> Option<Vec<
     let out: Vec<u8> = []
     for i in 0..parts.len() {
         let part = parts.at(i)
-        if part.as_string_node() is .Some(string) && is_parser_str(part) { out.push_bytes(checker.utf8_value(string)) }
+        if !is_parser_str(part) { continue }
+        // A part has no delimiters to read it again with, as `utf8_value` does.
+        let buffered = part.in_buffer()
+        if buffered.as_string_node() is .Some(string) {
+            let is_utf8 = buffered.t.utf8 || string.is_forced_utf8_encoding()
+            out.push_bytes(rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(checker.source, string.unescaped(), is_utf8))
+        }
     }
     .Some(move out)
 }
@@ -215,7 +230,9 @@ priv fn Checker.unnecessary_fields(checker: Checker, call: prism.CallNode, metho
         string = checker.utf8_value(node)
     }
     let arguments = args[1..]
-    if is_splatted(args) || !checker.all_fields_literal(string, arguments)? { return .Ok(.None) }
+    if is_splatted(args) { return .Ok(.None) }
+    checker.check_scan(first, string)?
+    if !checker.all_fields_literal(string, arguments)? { return .Ok(.None) }
     let values: Vec<rb.Val> = []
     for argument in arguments { values.push(checker.argument_value(argument)?) }
     let binary = checker.source.encoding().is_binary()
@@ -228,10 +245,6 @@ priv fn Checker.unnecessary_fields(checker: Checker, call: prism.CallNode, metho
         .Ok(result) => result
         .Err(.Raise(crash)) => return .Err(crash.clone())
         .Err(.Arg) | .Err(.Unsupported) => return .Ok(.None)
-    }
-    // So is the path outside a UTF-8 locale, in a UTF-8 source.
-    if utf8 && !checker.file.has_utf8_path && !std.bytes.is_ascii(formatted) && call.arguments() is .Some(given) && checker.names_file(given.as_node()) {
-        return .Err(rb.Crash.new("Encoding::CompatibilityError", "incompatible encoding regexp match (UTF-8 regexp with BINARY (ASCII-8BIT) string)"))
     }
     // A binary source's literals are `ASCII-8BIT`: the result is never broken,
     // and `escape_control_chars` matches its UTF-8 regexp against the bytes as
@@ -246,16 +259,6 @@ priv fn Checker.unnecessary_fields(checker: Checker, call: prism.CallNode, metho
     }
     let replacement = checker.quote(body, call, node)
     .Ok(.Some(offense(call, method, move replacement, escaped_binary)))
-}
-
-/// Whether `node` holds a `__FILE__` whose path is not ASCII.
-priv fn Checker.names_file(checker: Checker, node: prism.Node) -> bool {
-    if std.bytes.is_ascii(checker.file.path) { return false }
-    let nodes = checker.file.nodes()
-    for id in node.index()..node.end() {
-        if nodes.node(id).kind() == .SourceFileNode { return true }
-    }
-    false
 }
 
 /// `splatted_arguments?`: a `splat`, or a `hash` holding a `kwsplat`

@@ -66,31 +66,30 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Proposed (awaiting sign-off)
 
-Found while porting to Blood. All are rare.
+Found while porting to Blood. None changes what a normal run reports.
 
-- **Very deep nesting overflows the stack.** 1,000 nested `if`s
-  (`Style/RedundantCondition`) or 300 nested ternaries
-  (`Lint/DuplicateBranch`, `Style/IdenticalConditionalBranches`) crash the
-  run; upstream reports offenses. The stack of a task-pool thread can't be
-  set in Blood.
-- **Latin-1 sources: `"\u{e9}"` against a literal `é`.** Upstream calls the
-  two strings equal, `Lint/DuplicateElsifCondition` and
-  `Style/IdenticalConditionalBranches` don't.
-- **`- 1.a { }` under Ruby 2.7.** Upstream's block starts at the sign, ours at
-  the digit, so `Lint/EmptyBlock` and `Metrics/BlockLength` report another
-  column.
-- **`Style/Documentation` on a class whose body is only `%()`.** We report it,
-  upstream doesn't.
-- **`Style/SuperArguments` with a block parameter in a default value.** On
-  `def w(a = ->(&b) {}, c = 1) = super(a, c) { }` upstream's cop raises and
-  prints a cop error; we report nothing.
-- **`Naming/FileName` on macOS in the `C` locale.** We report a found file with
-  an accented name, upstream doesn't.
-- **System errors.** Text and exit status match upstream's in 120 of 136 cases
-  tried, less Ruby's backtraces. The rest: an unmatched quote is worded as in
-  Ruby 3.3.6, an unreadable `Gemfile.lock` is not an error, a `-r` file that
-  raises shows only its message, `--auto-gen-config` is not supported, and a
-  failed `chmod` names the reference Ruby and platform.
+- **Files nested too deeply for Ruby's stack.** Upstream dies with
+  "stack level too deep"; so do we, at about the depth where Ruby 3.4.13 does
+  with its default stack, and without the backtrace. Where upstream stops
+  earlier (1,000 nested `begin`s), we report offenses.
+- **System errors.** The message and the exit status are upstream's, with these
+  exceptions:
+  - Ruby's backtraces are not printed, but for the frames of a file loaded with
+    `-r`, `require:` or `plugins:`. An unreadable `Gemfile.lock` lacks the
+    `file:line` before the message.
+  - An unmatched quote in `.rubocop` or `RUBOCOP_OPTS` is worded as in Ruby
+    3.3.6, and a failed `chmod` names the reference Ruby and platform.
+  - `-r bad.rb --bogus` reports the option, not the file.
+  - The warning about a cache that can't be written names the directory without
+    its checksum part, and is not given when there are such directories already.
+- **`--auto-gen-config` is not supported yet**
+  ([#484](https://github.com/joeldrapper/rubocop-native/issues/484)).
+- **The `C` locale and names that are not ASCII.** Upstream aborts when it is
+  given arguments in a directory with such a name, inspects `é.rb` twice for
+  `rubocop . é.rb`, and with json 3 raises when `--format json` reports such a
+  file's name. We inspect it, once, and print the report. ISO-8859-1 locales
+  differ too.
+- **`alias :a %s()` for Ruby 2.7** is a syntax error upstream only.
 
 ## Upstream bugs reproduced
 
