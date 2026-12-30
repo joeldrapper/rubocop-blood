@@ -2,64 +2,62 @@ namespace rn.cops.style_format_string
 
 /// (offense text, replacement) per offense, and the number of cop errors.
 priv fn run(style: str, ruby: str, src: str) -> (Vec<(str, Option<str>)>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let yml = "AllCops:\n  TargetRubyVersion: ${ruby}\nStyle/FormatString:\n  EnforcedStyle: ${style}\n"
-    let found = rn.testing.run_cop(yml, COP_NAME, std.bytes.of_str(src).view_of())
-    let offenses = move found.offenses
-    offenses.sort_by({ a, b => a.begin.cmp(b.begin) })
-    let out: Vec<(str, Option<str>)> = []
-    for o in offenses {
-        let fix: Option<str> = if o.correctable { .Some(o.edits[0].replacement_str().clone()) } else { .None }
-        out.push((src[o.begin..o.end].clone(), move fix))
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: ${ruby}\nStyle/FormatString:\n  EnforcedStyle: ${style}\n", COP_NAME, src)
+    found.offenses.sort_by_key { o => o.begin }
+    let offenses: Vec<(str, Option<str>)> = []
+    for o in found.offenses {
+        let replacement: Option<str> = .None
+        if o.correctable { replacement = .Some(o.edits[0].replacement_str()) }
+        offenses.push((src[o.begin..o.end].clone(), replacement))
     }
-    (move out, found.errors.len())
+    (move offenses, found.errors.len())
 }
 
+/// The replacement of the only offense in `src`.
 priv fn one(style: str, src: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let (offs, errors) = run(style, "3.4", src)
-    assert (offs.len(), errors) == (1, 0)
-    offs[0].1.clone()
+    let (offenses, errors) = run(style, "3.4", src)
+    assert (offenses.len(), errors) == (1, 0)
+    offenses[0].1.clone()
 }
 
 test "format style" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        assert (one("format", "sprintf('%s', 1)")) == (Option.Some("format"))
-        assert (one("format", "x % [1, 2]")) == (Option.Some("format(x, 1, 2)"))
-        assert (one("format", "'%{a}' % { a: 1 }")) == (Option.Some("format('%{a}', a: 1)"))
-        assert (one("format", "'%s' % y")) == Option<str>.None
-        assert (one("format", "'%s' % y&.to_s")) == (Option.Some("format('%s', y&.to_s)"))
-        assert (run("format", "3.4", "x&.%([1]); x % y; format('%s')").0.is_empty())
+        assert one("format", "sprintf('%s', 1)") == .Some("format")
+        assert one("format", "x % [1, 2]") == .Some("format(x, 1, 2)")
+        assert one("format", "'%{a}' % { a: 1 }") == .Some("format('%{a}', a: 1)")
+        assert one("format", "'%s' % y") == .None
+        assert one("format", "'%s' % y&.to_s") == .Some("format('%s', y&.to_s)")
+        assert run("format", "3.4", "x&.%([1]); x % y; format('%s')").0.is_empty()
     }
 }
 
 test "sprintf style" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        assert (one("sprintf", "format('%s', 1)")) == (Option.Some("sprintf"))
-        assert (one("sprintf", "\"%s\" % [1, 2]")) == (Option.Some("sprintf(\"%s\", 1, 2)"))
+        assert one("sprintf", "format('%s', 1)") == .Some("sprintf")
+        assert one("sprintf", "\"%s\" % [1, 2]") == .Some("sprintf(\"%s\", 1, 2)")
     }
 }
 
 test "percent style" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        assert (one("percent", "format('%s', a, b)")) == (Option.Some("'%s' % [a, b]"))
-        assert (one("percent", "format('%s', a: 1)")) == (Option.Some("'%s' % { a: 1 }"))
-        assert (one("percent", "format('%s', *{ a: 1 })")) == (Option.Some("'%s' % { a: 1 }.to_a"))
-        assert (one("percent", "format('%s', *a)")) == (Option.Some("'%s' % a"))
+        assert one("percent", "format('%s', a, b)") == .Some("'%s' % [a, b]")
+        assert one("percent", "format('%s', a: 1)") == .Some("'%s' % { a: 1 }")
+        assert one("percent", "format('%s', *{ a: 1 })") == .Some("'%s' % { a: 1 }.to_a")
+        assert one("percent", "format('%s', *a)") == .Some("'%s' % a")
         for (arg, want) in [("a ? b : c", "(a ? b : c)"), ("a + b", "(a + b)"), ("a.+(b)", "a.+(b)"), ("a[1]", "(a[1])"), ("a.b = 1", "(a.b = 1)"), ("x = 1", "(x = 1)"), ("1..2", "(1..2)"), ("- 1", "(- 1)")] {
-            let src = "format('%s', ${arg})"
-            assert (rs.opt.unwrap(one("percent", src))) == ("'%s' % ${want}")
+            assert one("percent", "format('%s', ${arg})") == .Some("'%s' % ${want}")
         }
         // parser_whitequark folds `- 1` into an `int` literal.
-        let (offs, _) = run("percent", "3.2", "format('%s', - 1)")
-        assert (offs[0].1) == (Option.Some("'%s' % - 1"))
+        assert run("percent", "3.2", "format('%s', - 1)").0[0].1 == .Some("'%s' % - 1")
     }
 }
 
 test "nested and errors" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let (offs, _) = run("percent", "3.4", "format('%s', format('%s', 1))")
-        assert (offs.len()) == 2
-        assert (offs[0].1.is_some() && offs[1].1.is_none())
+        let (offenses, _) = run("percent", "3.4", "format('%s', format('%s', 1))")
+        assert offenses.len() == 2
+        assert offenses[0].1.is_some() && offenses[1].1.is_none()
         // `nil.type`: a cop error and no offense.
-        assert (run("format", "3.4", "'%s'.%()")) == ([], 1)
+        assert run("format", "3.4", "'%s'.%()") == ([], 1)
     }
 }

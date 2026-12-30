@@ -38,13 +38,16 @@ pub fn CliExit.error(message: str) -> CliExit { CliExit { stderr: line(message),
 /// `rescue OptionArgumentError => e; warn Rainbow(e.message).red; STATUS_ERROR`.
 pub fn CliExit.argument_error(message: str, color: bool) -> CliExit { CliExit.error(rn.formatter.color.paint(color, message, .Red)) }
 
+/// Nothing rescues `error`: Ruby dies of it.
+pub fn CliExit.uncaught(error: rn.rstring.RubyError) -> CliExit { CliExit { stderr: line(error.full_message()), status: 1 } }
+
 /// `text` with a newline after it, as Ruby's `puts` and `warn` write it: none is
 /// added to a text that ends in one.
 pub fn line(text: str) -> str { if text.ends_with("\n") { text.clone() } else { "${text}\n" } }
 
 /// What parsing reads from the process besides the arguments.
 pub struct ParseEnv {
-    /// `$RUBOCOP_OPTS`.
+    /// `$RUBOCOP_OPTS`, as an [rn.rstring.os_text] spelling.
     pub rubocop_opts: Option<str>
     /// The working directory: `.rubocop`, `.rubocop_todo.yml` and
     /// `--changed PATH` are relative to it.
@@ -53,18 +56,18 @@ pub struct ParseEnv {
     pub posixly_correct: bool
     /// Rainbow's default.
     pub color: bool
-    /// The locale is UTF-8 (`Encoding.default_external`), so `ARGV` holds UTF-8
-    /// strings.
-    pub utf8_locale: bool
+    /// `Encoding.default_external`, the encoding of `ARGV` and of what is read
+    /// from files.
+    pub external: rn.discovery.External
 }
 
 pub fn ParseEnv.from_process() -> ParseEnv needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     ParseEnv {
-        rubocop_opts: std.sys.Env.var_bytes("RUBOCOP_OPTS").map({ move bytes => std.text.from_utf8_lossy(bytes.view_of()) })
+        rubocop_opts: std.sys.Env.var_bytes("RUBOCOP_OPTS").map({ move bytes => rn.rstring.os_text(bytes.view_of()) })
         cwd: std.sys.Fs.resolve(".") ?? "."
         posixly_correct: std.sys.Env.var_bytes("POSIXLY_CORRECT").is_some()
         color: rn.formatter.color.enabled_by_default()
-        utf8_locale: rn.discovery.locale_is_utf8()
+        external: rn.discovery.default_external()
     }
 }
 
@@ -73,7 +76,7 @@ pub fn parse_with(args: [Vec<u8>], env: ParseEnv) -> Result<rn.cli.options.Optio
     // Bytes that are not UTF-8 are spelled as private-use characters, so
     // distinct arguments stay distinct and paths can be turned back.
     let argv = [rn.rstring.os_text(arg) for arg in args]
-    if env.utf8_locale && raises_on_bytes(args) { return .Err(CliExit.error("invalid byte sequence in UTF-8")) }
+    if env.external == .Utf8 && raises_on_bytes(args) { return .Err(CliExit.error("invalid byte sequence in UTF-8")) }
     let server = rn.cli.server.preprocess(mut argv, env)?
     if server.command is .Some(command) && command.exits() { return .Ok(.{ server: move server }) }
     try rn.cli.options.parse(move argv, env, move server)
@@ -89,23 +92,37 @@ priv fn raises_on_bytes(args: [Vec<u8>]) -> bool {
     false
 }
 
-/// Default arguments: `ArgumentsFile` and `ArgumentsEnv`. The error is the
-/// message Ruby raises.
+/// Default arguments: `ArgumentsFile` and `ArgumentsEnv`.
 namespace rn.cli.default_args
 
 /// `ArgumentsEnv.read_as_arguments`.
-pub fn from_env(env: rn.cli.ParseEnv) -> Result<Vec<str>, str> { rn.cli.shellwords.split(env.rubocop_opts ?? "") }
+pub fn from_env(env: rn.cli.ParseEnv) -> Vec<str> fails { rn.rstring.RubyError } {
+    let text = env.rubocop_opts ?? ""
+    let bytes = rn.rstring.path_bytes(text)
+    if env.external == .Utf8 && !env.external.accepts(bytes) { fail invalid(env.external) }
+    split(text)?
+}
 
 /// `ArgumentsFile.read_as_arguments`: `.rubocop` in the working directory (not the
 /// project's root, not home), if it is not a directory.
-pub fn from_file(env: rn.cli.ParseEnv) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+pub fn from_file(env: rn.cli.ParseEnv) -> Vec<str> needs { std.sys.Fs } fails { rn.rstring.RubyError } {
     let path = rn.rstring.fs_path(std.path.join(env.cwd, ".rubocop"))
     match try std.sys.Fs.stat_follow_os(path) {
-        .Err(_) => return .Ok([])
-        .Ok(found) => if found.kind is .Dir { return .Ok([]) }
+        .Err(_) => return []
+        .Ok(found) => if found.kind is .Dir { return [] }
     }
     match try std.sys.Fs.read_os(path) {
-        .Ok(bytes) => rn.cli.shellwords.split(std.text.from_utf8_lossy(bytes))
-        .Err(e) => .Err(rn.config.helper.reason(e.kind))
+        .Ok(bytes) => {
+            if !env.external.accepts(bytes) { fail invalid(env.external) }
+            split(rn.rstring.os_text(bytes))?
+        }
+        .Err(error) => fail rn.errno.unreadable(error.kind, ".rubocop")
     }
 }
+
+/// Matching a regexp against text that is not valid.
+priv fn invalid(external: rn.discovery.External) -> rn.rstring.RubyError { argument_error("invalid byte sequence in ${external.name()}") }
+
+priv fn split(line: str) -> Vec<str> fails { rn.rstring.RubyError } { rn.cli.shellwords.split(line).map_err({ move message => argument_error(message) })? }
+
+priv fn argument_error(message: str) -> rn.rstring.RubyError { rn.rstring.RubyError { class: "ArgumentError", message: message.clone() } }

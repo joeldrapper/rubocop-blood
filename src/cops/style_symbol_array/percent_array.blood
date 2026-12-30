@@ -112,7 +112,7 @@ pub fn preferred_delimiters(config: rn.config.config.Config, ty: str) -> Result<
     let .Some(rn.config.value.Value.Hash(preferred)) = own.get("PreferredDelimiters") else { return .Err("PreferredDelimiters is not a hash") }
     for key in preferred.keys_view() {
         let known = if key is rn.config.value.Value.Str(name) { delimiter_type(name) } else { false }
-        if !known { return .Err("Invalid preferred delimiter config key: ${rs.debug_value(key)}") }
+        if !known { return .Err("Invalid preferred delimiter config key: ${key.inspect()}") }
     }
     let of_type = preferred.get_view(rn.config.value.Value.Str(ty.clone()))
     let chosen = match preferred.get_view(rn.config.value.Value.Str("default")) {
@@ -259,7 +259,7 @@ pub fn percent_literal_correction(source: rn.source.SourceFile, node: (u64, u64)
         }
     }
     let delims: Vec<u32> = if escape { delimiters[1].clone() } else { delimiters[0].clone() }
-    let out: Vec<u8> = ['%', if escape { rs.byte.to_ascii_uppercase(char) } else { char }]
+    let out: Vec<u8> = ['%', if escape { std.text.ascii_upper(char) } else { char }]
     if !delims.is_empty() { out.push_bytes(utf8_of(delims[0])) }
     let lines = source.line_index()
     if lines.line_of(node.0) == lines.line_of(node.1) {
@@ -320,7 +320,8 @@ priv fn multiline_contents(source: rn.source.SourceFile, node: (u64, u64), words
 
 priv fn find(hay: [u8], needle: [u8]) -> Option<u64> {
     if needle.is_empty() { return .Some(0) }
-    rs.bytes.find(hay, needle)
+    let at = std.bytes.find(hay, 0, hay.len(), needle)
+    if at < hay.len() { .Some(at) } else { .None }
 }
 
 /// `String#gsub` of a fixed string.
@@ -389,7 +390,7 @@ priv fn needs_escaping(value: [u8], enc: StrEnc) -> bool needs { std.sys.Env } {
 
 /// `Util#to_string_literal`.
 pub fn to_string_literal(value: [u8], enc: StrEnc) -> Vec<u8> needs { std.sys.Env } {
-    let utf8 = rs.bytes.utf8(value).is_some()
+    let utf8 = std.bytes.is_valid_utf8(value)
     if enc == .Utf8 && !utf8 { return inspect(value, enc) }
     // `compatible_external_encoding_for?` (on a copy).
     let compatible = if utf8_external() { utf8 } else { std.bytes.is_ascii(value) }
@@ -413,21 +414,20 @@ pub fn inspect(value: [u8], enc: StrEnc) -> Vec<u8> needs { std.sys.Env } {
         // ASCII-8BIT (or ASCII-only US-ASCII).
         rn.cops.style_string_concatenation.ruby_inspect.binary(value, mut out)
     } else {
-        let external = utf8_external()
-        for chunk in rs.bytes.utf8_chunks(value) {
-            inspect_text(chunk.valid, external, mut out)
-            for b in chunk.invalid { out.push_str("\\x${rs.fmt(b.to_u64(), "02X")}") }
-        }
+        inspect_utf8(value, utf8_external(), mut out)
     }
     out.push('"')
     move out
 }
 
-priv fn inspect_text(text: str, external: bool, mut out: Vec<u8>) {
-    let bytes: [u8] = text
+priv fn inspect_utf8(bytes: [u8], external: bool, mut out: Vec<u8>) {
     let at: u64 = 0
     while at < bytes.len() {
-        let decoded = text.decode_char(at)
+        let .Ok(decoded) = (try std.bytes.decode_utf8_at(bytes, at)) else {
+            out.push_str("\\x${std.text.fmt_hex_u64_upper(bytes[at].to_u64(), 2)}")
+            at += 1
+            continue
+        }
         let c: u32 = decoded.c + 0u32
         let next: u8 = if at + 1 < bytes.len() { bytes[at + 1] } else { 0 }
         match c {
@@ -444,11 +444,11 @@ priv fn inspect_text(text: str, external: bool, mut out: Vec<u8>) {
             0x1b => out.push_bytes(b"\\e")
             _ => {
                 if !external && c > 0xffff {
-                    out.push_str("\\u{${rs.fmt(c.to_u64(), "X")}}")
+                    out.push_str("\\u{${std.text.fmt_hex_u64_upper(c.to_u64(), 1)}}")
                 } else if c < 0x20 || (c >= 0x7f && c <= 0x9f) || (!external && c > 0x7f) || c == 0x2028 || c == 0x2029 {
-                    out.push_str("\\u${rs.fmt(c.to_u64(), "04X")}")
+                    out.push_str("\\u${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}")
                 } else {
-                    for i in at..at + decoded.len { out.push(bytes[i]) }
+                    out.push_bytes(bytes[at..at + decoded.len])
                 }
             }
         }

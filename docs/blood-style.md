@@ -36,9 +36,8 @@ model for a cop.
 - Comprehensions build lists: `[n.location() for n in list.iter() if keep(n)]`.
 - No parentheses round a whole expression, no block used as a value where a
   function would do, no `return` in tail position.
-- Use `std` before `rs`. The `rs` helpers copy another language's library and are
-  going away: `rs.opt.unwrap`, `rs.seq.extend`, `rs.iter` and the like have a
-  direct Blood spelling. Do not add a use of one.
+- Look in `std` before writing a helper (`blood guide std`), and in
+  `src/cops/util/` before writing one for cops.
 - Offenses: `rn.offense.Offense.new(COP_NAME, message, begin, end)`, then
   `.corrected_by([edits])` or `.corrected_with(corrector)`. Edits:
   `Edit.replace`, `Edit.insert`, `Edit.remove`.

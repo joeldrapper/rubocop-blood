@@ -70,7 +70,7 @@ pub fn Launch.new() -> Launch needs { std.sys.Env } {
 }
 
 priv fn cache_home() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) { return dir }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) && !dir.is_empty() { return dir }
     if std.sys.Env.var("HOME") is .Some(home) { return "${home}/.cache" }
     std.sys.Env.var("TMPDIR") ?? "/tmp"
 }
@@ -86,24 +86,29 @@ priv fn Launch.command(launch: Launch, cwd: Option<str>) -> std.sys.Command need
         std.sys.arg(mut command, launch.ruby)
     }
     for flag in launch.flags { std.sys.arg(mut command, flag) }
-    std.sys.arg(mut command, launch.script ?? launch.extracted_script())
+    let script: Option<str> = if launch.script is .Some(path) { .Some(path.clone()) } else { launch.extracted_script() }
+    if script is .Some(path) {
+        std.sys.arg(mut command, path)
+    } else {
+        std.sys.arg(mut command, "-e")
+        std.sys.arg(mut command, std.text.from_utf8_lossy(WORKER_RB))
+    }
     // A directory that is not UTF-8 can only be the current one, inherited.
     if cwd is .Some(dir) && !rn.rstring.path_is_raw(dir) { std.sys.in_dir(mut command, dir) }
     move command
 }
 
 /// The path of the embedded worker script, written once to the cache
-/// directory under a name that changes with its content.
-priv fn Launch.extracted_script(launch: Launch) -> str needs { std.sys.Fs, std.sys.Process } {
+/// directory under a name that changes with its content; `None` if it can't be.
+priv fn Launch.extracted_script(launch: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let script: [u8] = WORKER_RB
     let name = "${launch.cache_dir}/worker-${std.text.fmt_hex_u64(std.hash.fnv1a(script), 16)}"
     let path = "${name}.rb"
-    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(meta) && meta.kind == .File { return path }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(meta) && meta.kind == .File { return .Some(path) }
     let _ = try std.sys.Fs.make_dir_all(launch.cache_dir)
     // Another process may be writing it too: each renames its own copy.
     let own = "${name}.${std.sys.Process.pid()}.${std.sync.next_unique_id()}.tmp"
-    if (try std.sys.Fs.write(own, script.to_vec())).is_ok() { let _ = try std.sys.Fs.rename(own, path) }
-    move path
+    if (try std.sys.Fs.write(own, script.to_vec())).is_ok() && (try std.sys.Fs.rename(own, path)).is_ok() { .Some(move path) } else { .None }
 }
 
 /// How to start a worker.
@@ -137,7 +142,7 @@ pub fn Worker.launch(launch: Launch, options: SpawnOptions, stop: Atomic<bool>) 
     let io = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     let child = match move try std.sys.spawn_io(launch.command(options.cwd), io) {
         .Ok(child) => child
-        .Err(e) => return .Err(error(.Other, io_message(e)))
+        .Err(e) => return .Err(error(.Other, rn.errno.message(e.kind)))
     }
     let worker = Worker { child, input: std.bytes.Bytes.with_capacity(1 << 16), timeout: options.timeout }
     let hello = std.json.Doc.new()
@@ -262,7 +267,7 @@ priv fn Worker.read(mut worker: Worker, deadline: Option<u64>, stop: Atomic<bool
             }
             .Ok(_) => {}
             .Err(e) => {
-                if e.kind != .TimedOut { return .Err(error(.Other, io_message(e))) }
+                if e.kind != .TimedOut { return .Err(error(.Other, rn.errno.message(e.kind))) }
                 if stop.load(.Acquire) { return .Err(error(.Stopped, "stopped")) }
             }
         }
@@ -335,23 +340,6 @@ priv fn Worker.abandon(move worker: Worker) needs { std.sys.Process } {
             std.sys.IoChild.abort(move child)
         }
     }
-}
-
-/// An I/O failure as the operating system describes it.
-priv fn io_message(e: std.sys.IoError) -> str {
-    let (text, code): (str, i32) = match e.kind {
-        .NotFound => ("No such file or directory", 2)
-        .NotPermitted => ("Operation not permitted", 1)
-        .Denied => ("Permission denied", 13)
-        .Exists => ("File exists", 17)
-        .NotDir => ("Not a directory", 20)
-        .IsDir => ("Is a directory", 21)
-        .Invalid => ("Invalid argument", 22)
-        .BrokenPipe => ("Broken pipe", 32)
-        .Other { code } => (e.kind.message(), code)
-        _ => return e.kind.message()
-    }
-    "${text} (os error ${code})"
 }
 
 /// How a process ended.

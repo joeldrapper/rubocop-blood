@@ -438,11 +438,12 @@ priv fn Checker.find_valid_order(checker: Checker, lhs: [prism.Node], rhs: [pris
     }
     let order: Vec<u64> = []
     while free_dependency(dependencies) is .Some(at) {
-        let (matched, _) = dependencies.remove(at) catch { _ => rs.panic<(u64, Vec<u64>)>("a position in deps") }
+        let matched = dependencies[at].0
+        let _ = dependencies.try_remove(at)
         order.push(matched)
-        for i in 0..dependencies.len() { rs.seq.retain(mut dependencies[i].1, { e => e != matched }) }
+        for i in 0..dependencies.len() { dependencies[i].1.retain({ edge => edge != matched }) }
     }
-    if dependencies.len() == 0 { .Some(move order) } else { .None }
+    if dependencies.is_empty() { .Some(move order) } else { .None }
 }
 
 /// A range's source as Parser's buffer holds it (UTF-8, LF line
@@ -498,7 +499,7 @@ priv fn sole_element_value(root: prism.Node) -> Option<Vec<u8>> {
 priv fn Checker.element_source(checker: Checker, node: prism.Node, delims: ([u8], [u8])) -> Option<Vec<u8>> needs { prism.C, std.sys.Env } {
     if node.as_string_node() is .Some(s) && s.opening_loc().is_none() {
         let value = checker.value(s.unescaped(), s.is_forced_utf8_encoding(), s.content_loc(), delims)
-        if !checker.file.source.encoding().is_binary() && rs.bytes.utf8(value).is_none() { return .None }
+        if !checker.file.source.encoding().is_binary() && !std.bytes.is_valid_utf8(value) { return .None }
         return .Some(quote(value))
     }
     if node.as_symbol_node() is .Some(s) && s.opening_loc().is_none() {
@@ -531,7 +532,7 @@ priv fn join(assignments: [Vec<u8>], separator: str) -> Vec<u8> {
 /// The edit replacing the `masgn` at `masgn` (or its modifier statement);
 /// `None` where an element cannot be written out.
 priv fn Checker.correction(checker: Checker, lhs: [prism.Node], array: prism.ArrayNode, elements: [prism.Node], masgn: (u64, u64), modifier: Option<prism.RescueModifierNode>, parent: Parent) -> Option<rn.offense.Edit> needs { prism.C, std.sys.Env } {
-    let order = rs.opt.unwrap(checker.find_valid_order(lhs, elements, false))
+    let order = checker.find_valid_order(lhs, elements, false)?
     let source = checker.file.source
     let delims = (delimiter(source.raw, array.opening_loc()), delimiter(source.raw, array.closing_loc()))
     let assignments: Vec<Vec<u8>> = Vec.with_capacity(order.len())
@@ -543,8 +544,8 @@ priv fn Checker.correction(checker: Checker, lhs: [prism.Node], array: prism.Arr
         assignments.push(move line)
     }
     let (start, end) = masgn
-    let offset = rs.text.repeat(" ", rn.cops.util.column(source, start))
-    let indentation = "${offset}${rs.text.repeat(" ", checker.cop.width)}"
+    let offset = " ".repeat(rn.cops.util.column(source, start))
+    let indentation = "${offset}${" ".repeat(checker.cop.width)}"
     // Below 2.7 a rescue modifier is the `masgn`'s parent whatever is around.
     if !(checker.cop.pre27 && modifier.is_some()) {
         match parent {
@@ -608,7 +609,7 @@ priv fn ident_char(c: u32) -> bool {
 
 priv fn ident(s: str) -> bool {
     let first = true
-    for c in rs.text.chars(s) {
+    for c in s.chars() {
         if !ident_char(c) || (first && c >= '0' && c <= '9') { return false }
         first = false
     }
@@ -617,20 +618,18 @@ priv fn ident(s: str) -> bool {
 
 /// Whether `Symbol#inspect` prints `s` without quotes.
 priv fn plain_symbol(s: str) -> bool {
-    if rs.seq.contains(OPERATORS, s) { return true }
-    if rs.text.strip_prefix(s, "$$") is .Some(rest) {
+    if std.slice.any(OPERATORS, { operator => operator == s }) { return true }
+    if s.starts_with("$$") {
+        let rest = s[1..]
         if rest.len() == 1 && "~*$$?!@/\\;,.=:<>\"&`'+0_".contains(rest) { return true }
-        if !rest.is_empty() && std.slice.all(std.bytes.of_str(rest), { b => std.text.is_ascii_digit(b) }) { return true }
-        if rs.text.strip_prefix(rest, "-") is .Some(option) {
-            let chars = rs.text.chars(option)
-            return chars.len() == 1 && ident_char(chars[0])
-        }
+        let bytes: [u8] = rest
+        if !bytes.is_empty() && std.slice.all(bytes, { b => std.text.is_ascii_digit(b) }) { return true }
+        if rest.starts_with("-") { return rest.char_count() == 2 && ident_char(rest.decode_char(1).c) }
         return ident(rest)
     }
-    if rs.text.strip_prefix(s, "@@") is .Some(rest) { return ident(rest) }
-    if rs.text.strip_prefix(s, "@") is .Some(rest) { return ident(rest) }
-    let bytes = std.bytes.of_str(s)
-    let suffixed = bytes.len() > 0 && (bytes[bytes.len() - 1] == '?' || bytes[bytes.len() - 1] == '!' || bytes[bytes.len() - 1] == '=')
+    if s.starts_with("@@") { return ident(s[2..]) }
+    if s.starts_with("@") { return ident(s[1..]) }
+    let suffixed = s.ends_with("?") || s.ends_with("!") || s.ends_with("=")
     ident(if suffixed { s[..s.len() - 1] } else { s })
 }
 
@@ -644,7 +643,7 @@ fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
     if (utf8_external || std.text.is_ascii(s)) && plain_symbol(s) { return std.bytes.of_str(":${s}") }
     let ascii = std.text.is_ascii(s)
     let out = ":\""
-    let chars = rs.text.chars(s)
+    let chars = [c + 0u32 for c in s.chars()]
     for i in 0..chars.len() {
         let c = chars[i]
         match c {
@@ -659,9 +658,9 @@ fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
             '\x08' => out.push("\\b")
             '\x07' => out.push("\\a")
             '\x1b' => out.push("\\e")
-            c if c < 128 && !rn.unicode.is_print(c) && ascii => { out.push("\\x${rs.fmt(c.to_u64(), "02X")}") }
-            c if (!rn.unicode.is_print(c) || (!utf8_external && c >= 128)) && c < 0x10000 => { out.push("\\u${rs.fmt(c.to_u64(), "04X")}") }
-            c if !rn.unicode.is_print(c) || !utf8_external && c >= 128 => { out.push("\\u{${rs.fmt(c.to_u64(), "X")}}") }
+            c if c < 128 && !rn.unicode.is_print(c) && ascii => out.push("\\x${std.text.fmt_hex_u64_upper(c.to_u64(), 2)}")
+            c if (!rn.unicode.is_print(c) || (!utf8_external && c >= 128)) && c < 0x10000 => out.push("\\u${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}")
+            c if !rn.unicode.is_print(c) || !utf8_external && c >= 128 => out.push("\\u{${std.text.fmt_hex_u64_upper(c.to_u64(), 1)}}")
             c => out.push_scalar(c)
         }
     }

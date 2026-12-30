@@ -873,7 +873,7 @@ module RuboCopNativeWorker
     # cached coderange (see `message_data`).
     def utf8?(str) = str.unpack1('a*').force_encoding(Encoding::UTF_8).valid_encoding?
 
-    def scrub(str) = str.unpack1('a*').force_encoding(Encoding::UTF_8).scrub("�")
+    def scrub(str) = str.unpack1('a*').force_encoding(Encoding::UTF_8).scrub
   end
 end
 
