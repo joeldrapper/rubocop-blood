@@ -2,174 +2,115 @@ namespace rn.cops.style_redundant_conditional
 
 pub const COP_NAME: str = "Style/RedundantConditional"
 
-/// `RuboCop::AST::Node.COMPARISON_OPERATORS`.
-pub const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantConditional), notes: "zero diffs: spec corpus (8 offenses), real-world corpus own and default config, IndentationWidth / Layout/IndentationWidth Width variants and TargetRubyVersion 3.4 (edge fixtures incl. elsif, unless, ternary, csend, block-pass), ISO-8859-1 and Shift_JIS LF/CRLF -A byte-identical, autocorrect -a/-A on rails/mastodon/discourse and rubocop spec suite (53 offenses, 53 corrected)" }
 
-@derive(Copy)
-pub struct RedundantConditional {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    match indentation_width(options, config) {
+        .Ok(width) => .Ok(.StyleRedundantConditional(Box.new(Configured { width })))
+        .Err(problem) => .Err(problem.clone())
+    }
+}
+
+/// `configured_indentation_width`:
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`
+priv fn indentation_width(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<u64, str> {
+    if options.get("IndentationWidth") is .Some(width) && width.truthy() { return spaces(width) }
+    if config.for_cop("Layout/IndentationWidth") is .Some(layout) && layout.get("Width") is .Some(width) && width.truthy() { return spaces(width) }
+    .Ok(2)
+}
+
+priv fn spaces(width: rn.config.value.Value) -> Result<u64, str> {
+    if width is .Int(count) && count >= 0 { return .Ok(count.to_u64()) }
+    .Err("unsupported indentation width ${width.to_s()}")
 }
 
 @derive(Copy)
 pub struct Configured {
-    /// `configured_indentation_width`.
+    /// The indentation width.
     width: u64
 }
 
-pub fn RedundantConditional.name(self_: RedundantConditional) -> str from {} { COP_NAME }
-
-pub fn RedundantConditional.configure(self_: RedundantConditional, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['IndentationWidth'] ||
-    //  config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-    let width_value = ({
-        let o1_: Option<view rn.config.value.Value> = .None
-        for x0_ in ({
-            let o2_: Vec<rn.config.value.Value> = []
-            for y4_ in [cop_config.get("IndentationWidth"), (match config.for_cop("Layout/IndentationWidth") { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })] {
-                if y4_ is .Some(x3_) { o2_.push(x3_.to_owned()) }
-            }
-            o2_
-        }) {
-            let v = x0_
-            if (v.truthy()) {
-                o1_ = .Some(x0_)
-                break
-            }
-        }
-        o1_
-    })
-    let width = match width_value {
-        .None => 2
-        .Some(rn.config.value.Value.Int(i)) if i >= 0 => i.to_u64()
-        .Some(v) => return .Err("unsupported indentation width ${v.to_s()}")
-    }
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantConditional(Box.new(Configured { width })))
-}
-
-pub fn RedundantConditional.native_autocorrect(self_: RedundantConditional) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { width: self_.width, offenses: [] }, CheckerCx { file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
-        let n = nodes.node(id)
-        if n.as_if_node() is .Some(n) { v.visit_if_node(v_cx, n) } else if n.as_unless_node() is .Some(n) { v.visit_unless_node(v_cx, n) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let node = nodes.node(id)
+        let found = if node.as_if_node() is .Some(conditional) { of_if(conditional) } else { of_unless(node) }
+        if found is .Some(redundant) { offenses.push(cop.offense(redundant, file.source)) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
+/// A conditional that returns what its condition does, or its negation.
 @derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
+priv struct Redundant {
+    condition: prism.Location
+    inverted: bool
+    range: (u64, u64)
+    is_elsif: bool
 }
 
-pub struct Checker {
-    width: u64
-    offenses: Vec<rn.offense.Offense>
+priv fn Configured.offense(cop: Configured, redundant: Redundant, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = redundant.range
+    let (open, close) = if redundant.inverted { ("!(", ")") } else { ("", "") }
+    let prefix = if redundant.is_elsif { "else\n${" ".repeat(rn.cops.util.column(source, begin) + cop.width)}" } else { "" }
+    let (from, to) = (redundant.condition.start(), redundant.condition.end())
+    // `node.condition.source`: the message takes the decoded text, the
+    // correction the buffer's bytes.
+    let message = "This conditional expression can just be replaced by `${if redundant.is_elsif { "\n" } else { "" }}$prefix$open${source.text(from, to)}$close`."
+    let replacement = std.bytes.of_str("$prefix$open")
+    source.buffer_bytes(from, to, mut replacement)
+    replacement.push_str(close)
+    rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
 }
 
-/// The single node of a branch, if the branch has exactly one.
-pub fn single(stmts: Option<prism.StatementsNode>) -> Option<prism.Node> {
-    let body = (match stmts { .Some(t5_) => t5_, .None => return .None }).body()
-    if body.len() != 1 { return .None }
-    body.first()
+/// A modifier has no `else`, so it never matches.
+priv fn of_if(conditional: prism.IfNode) -> Option<Redundant> {
+    let condition = conditional.predicate()
+    if !is_comparison(condition) { return .None }
+    let other = single(conditional.subsequent()?.as_else_node()?.statements())?
+    let inverted = is_inverted(single(conditional.statements())?, other)?
+    let location = conditional.location()
+    // Parser ends an `elsif` at its last branch.
+    let is_elsif = conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    let end = if is_elsif { other.location().end() } else { location.end() }
+    .Some(Redundant { condition: condition.location(), inverted, range: (location.start(), end), is_elsif })
 }
 
-/// `true` for a `true` node, `false` for a `false` node.
-pub fn boolean(node: Option<prism.Node>) -> Option<bool> {
-    match node {
-        .Some(k6_) if k6_.kind() == prism.Kind.TrueNode => .Some(true)
-        .Some(k7_) if k7_.kind() == prism.Kind.FalseNode => .Some(false)
-        _ => .None
+/// Parser's `(if condition else_body unless_body)`.
+priv fn of_unless(node: prism.Node) -> Option<Redundant> {
+    let conditional = node.as_unless_node()?
+    let condition = conditional.predicate()
+    if !is_comparison(condition) { return .None }
+    let inverted = is_inverted(single(conditional.else_clause()?.statements())?, single(conditional.statements())?)?
+    let location = conditional.location()
+    .Some(Redundant { condition: condition.location(), inverted, range: (location.start(), location.end()), is_elsif: false })
+}
+
+/// `(send _ COMPARISON_OPERATOR _)`
+priv fn is_comparison(condition: prism.Node) -> bool {
+    let .Some(call) = condition.as_call_node() else { return false }
+    if !rn.cops.util.expression.is_comparison(call.name().as_slice()) || call.is_safe_navigation() { return false }
+    let arguments: u64 = 0
+    if call.arguments() is .Some(list) { arguments = list.arguments().len() }
+    if call.block() is .Some(block) {
+        if block.kind() != .BlockArgumentNode { return false }
+        arguments += 1
     }
+    arguments == 1
 }
 
-/// `(send _ COMPARISON_OPERATOR _)`.
-pub fn comparison(cond: prism.Node) -> bool {
-    let .Some(call) = cond.as_call_node() else { return false }
-    is_comparison_send(call)
+/// The node of a branch that has just one.
+priv fn single(branch: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let body = branch?.body()
+    if body.len() == 1 { body.first() } else { .None }
 }
 
-pub fn is_comparison_send(call: prism.CallNode) -> bool {
-    if call.is_safe_navigation() || !rs.seq.contains(COMPARISON_OPERATORS, call.name().as_slice()) { return false }
-    let args = (match call.arguments() { .Some(a) => a.arguments().len(), .None => 0 })
-    match call.block() {
-        .Some(b) if b.as_block_argument_node().is_some() => { args += 1 }
-        .Some(_) => return false
-        .None => {}
-    }
-    args == 1
+/// Whether the branches are `false` and `true` rather than `true` and `false`.
+priv fn is_inverted(if_branch: prism.Node, else_branch: prism.Node) -> Option<bool> {
+    if if_branch.kind() == .TrueNode && else_branch.kind() == .FalseNode { return .Some(false) }
+    if if_branch.kind() == .FalseNode && else_branch.kind() == .TrueNode { return .Some(true) }
+    .None
 }
-
-/// `if_branch` and `else_branch` in Parser's sense; returns whether the
-/// node is inverted, or `None` when it is no offense.
-pub fn Checker.inverted(if_branch: Option<prism.Node>, else_branch: Option<prism.Node>) -> Option<bool> {
-    match ((match boolean(if_branch) { .Some(t8_) => t8_, .None => return .None }), (match boolean(else_branch) { .Some(t9_) => t9_, .None => return .None })) {
-        (true, false) => .Some(false)
-        (false, true) => .Some(true)
-        _ => .None
-    }
-}
-
-pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, cond: prism.Node, inverted: bool, begin: u64, end: u64, elsif_keyword: Option<u64>) {
-    let src = self__cx.file.source
-    let loc = cond.location()
-    let (cb, ce) = (loc.start(), loc.end())
-    // `node.condition.source`: the message takes the decoded text; the
-    // replacement takes the buffer's bytes (UTF-8, LF) via `buffer_bytes`.
-    let condition = src.text(cb, ce)
-    let (open, close) = if inverted { ("!(", ")") } else { ("", "") }
-    let expression = "${open}${condition}${close}"
-    let replacement: Vec<u8> = Vec.new()
-    let msg = match elsif_keyword {
-        .Some(kw) => {
-            let col = rn.cops.util.column(src, kw)
-            let prefix = "else\n${rs.text.repeat(" ", col + self_.width)}"
-            rs.bytes.extend(mut replacement, prefix)
-            "\n${prefix}${expression}"
-        }
-        .None => expression
-    }
-    rs.bytes.extend(mut replacement, open)
-    src.buffer_bytes(cb, ce, mut replacement)
-    rs.bytes.extend(mut replacement, close)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "This conditional expression can just be replaced by `${msg}`.", begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
-}
-
-pub fn Checker.on_if(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) {
-    // `modifier_form?`: an `if` keyword with no `end` and no `then`, and
-    // not an `elsif`; such a node has no else branch, so it never matches.
-    let cond = node.predicate()
-    if !comparison(cond) { return }
-    let .Some(else_node) = (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) else { return }
-    let else_branch = single(else_node.statements())
-    let .Some(inverted) = Checker.inverted(single(node.statements()), else_branch) else { return }
-    let elsif = (match (match node.if_keyword_loc() { .Some(x10_) if (match x10_ { k => k.as_slice() == b"elsif" }) => Option.Some(x10_), _ => Option<prism.Location>.None }) { .Some(k) => Option.Some(k.start()), .None => Option<u64>.None })
-    let loc = node.location()
-    let (begin, end) = match elsif {
-        .Some(kw) => {
-            let last = rs.opt.unwrap(single(else_node.statements()))
-            (kw, last.location().end())
-        }
-        .None => (loc.start(), loc.end())
-    }
-    self_.add(self__cx, cond, inverted, begin, end, elsif)
-}
-
-pub fn Checker.on_unless(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) {
-    let cond = node.predicate()
-    if !comparison(cond) { return }
-    let .Some(else_node) = node.else_clause() else { return }
-    // Parser's `(if cond else_body unless_body)`.
-    let .Some(inverted) = Checker.inverted(single(else_node.statements()), single(node.statements())) else { return }
-    let loc = node.location()
-    self_.add(self__cx, cond, inverted, loc.start(), loc.end(), Option<u64>.None)
-}
-
-pub fn Checker.visit_if_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) { self_.on_if(self__cx, node) }
-
-pub fn Checker.visit_unless_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) { self_.on_unless(self__cx, node) }

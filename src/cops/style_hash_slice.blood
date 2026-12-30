@@ -4,525 +4,435 @@ pub const COP_NAME: str = "Style/HashSlice"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashSlice), notes: "zero diffs (offenses, -a, -A; default, json, emacs formatters byte for byte): spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus; fixtures with ActiveSupportExtensionsEnabled true/false x TargetRubyVersion 2.4/2.7/3.2/3.3 (Prism and parser_whitequark)/3.4: select/filter/reject, include?/exclude?/in?, ==/!=/eql?, negation (`!`, `not`), ranges, value-variable guards, %w/%i/%W/%I keys (\\u/\\x escapes, quotes, backslashes, interpolation), csend, numblock/itblock, heredocs, multi-line literals, comments, directives, CRLF, BOM, Latin-1, Shift_JIS, binary; upstream's NoMethodError, invalid-byte-sequence ArgumentError and %W join Encoding::CompatibilityError reproduced. Binary sources: the message is a formatted binary string with the raw bytes (#181), except that under parser_whitequark a %W element with a non-ASCII \\u escape gives a UTF-8 value, message and replacement; the replacement is encoding-tagged, so -a/-A reproduce upstream's corrector `incompatible character encodings` crash (exit 2, file unchanged) where it meets raw high bytes in the source (code or comment) or another replacement (#397)" }
 
-@derive(Copy)
-pub struct HashSlice {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let active_support = match config.all_cops("ActiveSupportExtensionsEnabled") {
+        .Some(value) => value.truthy()
+        .None => false
+    }
+    .Ok(.StyleHashSlice(Box.new(Configured { active_support })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     active_support: bool
 }
 
-pub fn HashSlice.name(self_: HashSlice) -> str from {} { COP_NAME }
-
-pub fn HashSlice.configure(self_: HashSlice, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleHashSliceCfg(Box.new(Cfg { active_support: (match config.all_cops("ActiveSupportExtensionsEnabled") { .Some(x0_) => x0_.truthy(), .None => false }) })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let name = call.name().as_slice()
+        if name != b"reject" && name != b"select" && name != b"filter" { continue }
+        // `(call _ _)`: no arguments (a literal block excludes a `&blk`).
+        let .Some(block) = rn.shapes.literal_block(call) else { continue }
+        if call.arguments().is_some() { continue }
+        let .Some(found) = subset_test(block) else { continue }
+        if cop.check(file, call, block, found) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn HashSlice.native_autocorrect(self_: HashSlice) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
-    let (w, w_cx) = (Walker { whitequark: file.config.parser_engine() == "parser_whitequark", offenses: [] }, WalkerCx { file, cfg: self_ })
-    for (_, call) in file.nodes().calls() { w.on_send(w_cx, call) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
+/// The block's subset `send` and its parameters (`block_with_first_arg_check?`
+/// with its captures).
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-}
-
-pub struct Walker {
-    /// `ParserEngine: parser_whitequark` (Parser builds the values).
-    whitequark: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn range(n: prism.Node) -> (u64, u64) {
-    let l = n.location()
-    (l.start(), l.end())
-}
-
-/// The block body's subset `send`, its method name, and whether it was
-/// wrapped in `!` (`block_with_first_arg_check?` with its captures).
-pub struct Matched {
-    key_name: Vec<u8>
-    value_name: Vec<u8>
+struct SubsetTest {
+    key_name: [u8]
+    value_name: [u8]
     send: prism.CallNode
-    /// The block body (the `!` send when negated).
+    /// The send's only argument.
+    argument: prism.Node
+    /// The block body: the `send`, or the `!` around it.
     body: prism.CallNode
 }
 
-/// A Parser `send` (no `&.`, no literal block) with exactly one argument.
-pub fn one_arg_send(n: prism.Node) -> Option<(prism.CallNode, prism.Node)> {
-    let c = (match n.as_call_node() { .Some(t1_) => t1_, .None => return .None })
-    if c.is_safe_navigation() || rn.shapes.literal_block(c).is_some() { return .None }
-    let args = rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())
-    if args.len() != 1 { return .None }
-    let arg = (match ({
-        let o4_: Option<prism.Node> = .None
-        for x3_ in args {
-            o4_ = .Some(x3_)
-            break
-        }
-        o4_
-    }) { .Some(t2_) => t2_, .None => return .None })
-    .Some((c, arg))
-}
-
-pub fn is_lvar(n: prism.Node, name: [u8]) -> bool {
-    (match n.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == name, .None => false })
-}
-
-/// `{(lvar _key) $_ _ | _ $_ (lvar _key)}` on a one-argument send.
-pub fn key_send(n: prism.Node, key: [u8]) -> Option<prism.CallNode> {
-    let (c, arg) = (match one_arg_send(n) { .Some(t5_) => t5_, .None => return .None })
-    if (match c.receiver() { .Some(r) => is_lvar(r, key), .None => false }) || is_lvar(arg, key) { .Some(c) } else { .None }
-}
-
-pub fn block_with_first_arg_check(block: prism.BlockNode) -> Option<Matched> {
-    let bp = (match (match block.parameters() { .Some(t7_) => t7_, .None => return .None }).as_block_parameters_node() { .Some(t6_) => t6_, .None => return .None })
-    if bp.locals().first().is_some() { return .None }
-    let ps = (match bp.parameters() { .Some(t8_) => t8_, .None => return .None })
-    if ps.optionals().first().is_some() || ps.posts().first().is_some() || ps.keywords().first().is_some() || ps.keyword_rest().is_some() || ps.block().is_some() || (match ps.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) { return .None }
-    let reqs: Vec<prism.Node> = ({
-        let o10_: Vec<prism.Node> = []
-        for x9_ in ps.requireds().iter() { o10_.push(x9_) }
-        o10_
-    })
-    if reqs.len() != 2 { return .None }
-    let key_name = (match reqs[0].as_required_parameter_node() { .Some(t11_) => t11_, .None => return .None }).name().as_slice().to_vec()
-    let value_name = (match reqs[1].as_required_parameter_node() { .Some(t12_) => t12_, .None => return .None }).name().as_slice().to_vec()
-    let stmts = (match (match block.body() { .Some(t14_) => t14_, .None => return .None }).as_statements_node() { .Some(t13_) => t13_, .None => return .None }).body()
-    if stmts.len() != 1 { return .None }
-    let stmt = (match stmts.first() { .Some(t15_) => t15_, .None => return .None })
-    if key_send(stmt, key_name) is .Some(send) {
-        let body = (match stmt.as_call_node() { .Some(t16_) => t16_, .None => return .None })
-        return .Some(Matched { key_name, value_name, send, body })
+priv fn subset_test(block: prism.BlockNode) -> Option<SubsetTest> {
+    let outer = block.parameters()?.as_block_parameters_node()?
+    if !outer.locals().is_empty() { return .None }
+    let params = outer.parameters()?
+    if !params.optionals().is_empty() || !params.posts().is_empty() || !params.keywords().is_empty() { return .None }
+    if params.keyword_rest().is_some() || params.block().is_some() { return .None }
+    if params.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .None }
+    let requireds = params.requireds()
+    if requireds.len() != 2 { return .None }
+    let key_name = requireds.at(0).as_required_parameter_node()?.name().as_slice()
+    let value_name = requireds.at(1).as_required_parameter_node()?.name().as_slice()
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let body = statements.at(0).as_call_node()?
+    let send = body
+    if key_send(body, key_name).is_none() {
+        // `(send $(send ...) :!)`
+        if body.name().as_slice() != b"!" || body.is_safe_navigation() || rn.shapes.literal_block(body).is_some() { return .None }
+        if rn.shapes.has_parser_args(body) { return .None }
+        send = body.receiver()?.as_call_node()?
     }
-    // (send $(send ...) :!)
-    let bang = (match stmt.as_call_node() { .Some(t17_) => t17_, .None => return .None })
-    if bang.name().as_slice() != b"!" || bang.is_safe_navigation() || rn.shapes.literal_block(bang).is_some() || !rn.cops.util.parser_eq.parser_args(bang.arguments(), bang.block()).is_empty() { return .None }
-    let send = (match key_send((match bang.receiver() { .Some(t19_) => t19_, .None => return .None }), key_name) { .Some(t18_) => t18_, .None => return .None })
-    .Some(Matched { key_name, value_name, send, body: bang })
+    let argument = key_send(send, key_name)?
+    .Some(SubsetTest { key_name, value_name, send, argument, body })
 }
 
-pub const SUBSET_METHODS: [[u8]; 4] = [b"==", b"!=", b"eql?", b"include?"]
-
-pub const AS_SUBSET_METHODS: [[u8]; 6] = [b"==", b"!=", b"eql?", b"include?", b"in?", b"exclude?"]
-
-pub fn first_arg(c: prism.CallNode) -> prism.Node {
-    rs.opt.unwrap(({
-        let o21_: Option<prism.Node> = .None
-        for x20_ in rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()) {
-            o21_ = .Some(x20_)
-            break
-        }
-        o21_
-    }))
+/// `{(lvar _key) $_ _ | _ $_ (lvar _key)}`: the argument of a Parser `send`
+/// (no `&.`, no literal block) with exactly one, one side of which reads
+/// `key`.
+priv fn key_send(call: prism.CallNode, key: [u8]) -> Option<prism.Node> {
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if args.len() != 1 { return .None }
+    let argument = args[0]
+    if (call.receiver() is .Some(receiver) && reads_local(receiver, key)) || reads_local(argument, key) { return .Some(argument) }
+    .None
 }
 
-/// Parser `begin` (`(...)`): its first child node, `None` for `()`.
-pub fn begin_first_child(n: prism.Node) -> Option<Option<prism.Node>> {
-    let p = (match n.as_parentheses_node() { .Some(t22_) => t22_, .None => return .None })
-    .Some((match p.body() { .Some(b) => match b.as_statements_node() {
-        .Some(s) => s.body().first()
-        .None => Option.Some(b)
-    }, .None => Option<prism.Node>.None }))
+priv fn reads_local(node: prism.Node, name: [u8]) -> bool {
+    match node.as_local_variable_read_node() {
+        .Some(local) => local.name().as_slice() == name
+        .None => false
+    }
 }
 
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { prism.C, rn.cops.Report } {
-    if !match (node.name().as_slice()) {
-        k23_ if (k23_ == b"reject" || k23_ == b"select" || k23_ == b"filter") => true
-        _ => false
-    } { return }
-    let .Some(block) = rn.shapes.literal_block(node) else { return }
-    // `(call _ _)`: no arguments (a literal block excludes a `&blk`).
-    if node.arguments().is_some() { return }
-    let .Some(m) = block_with_first_arg_check(block) else { return }
-    let .Some(ok) = self_.extracts_hash_subset(self__cx, node, m) else { return }
-    if !ok { return }
-    let key = self_.except_key(self__cx, m)
-    if !safe_to_register_offense(m, key, self__cx.file.source.raw) { return }
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode, block: prism.BlockNode, found: SubsetTest) -> Option<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let method = found.send.name().as_slice()
+    let extra = cop.active_support && (method == b"in?" || method == b"exclude?")
+    if !extra && method != b"==" && method != b"!=" && method != b"eql?" && method != b"include?" { return .None }
+    let .Some(excludes_range) = tests_range(found) else {
+        report_crash(file, call, "NoMethodError", "undefined method `begin_type?' for nil")
+        return .None
+    }
+    if excludes_range || !slices_key(file.source, found, method) { return .None }
+    let key = except_key(file.source, found)
+    let body = found.body.name().as_slice()
+    if (body == b"==" || body == b"!=") && !is_sym_or_str(file.source.raw, key) { return .None }
     // `except_key_source` runs before `semantically_subset_method?`.
-    let .Some((key_source, utf8)) = self_.except_key_source(self__cx, node, key) else { return }
-    if !semantically_slice_method(node, m) { return }
+    let (key_source, utf8) = except_key_source(file, call, key)?
+    if !semantically_slice_method(call.name().as_slice(), method, body == b"!") { return .None }
+
     // Bytes, as Parser's buffer holds them (raw in a binary source).
     let preferred = b"slice(".to_vec()
-    rs.bytes.extend(mut preferred, key_source)
+    preferred.push_bytes(key_source)
     preferred.push(')')
-    let begin = rs.opt.unwrap(node.message_loc()).start()
+    let begin = call.message_loc()?.start()
     let end = block.closing_loc().end()
     // `format(MSG, prefer:)`: a binary string with raw bytes in a binary
     // source, unless its non-ASCII text is a Parser UTF-8 value.
-    let binary = self__cx.file.source.encoding().is_binary() && !utf8
+    let binary = file.source.encoding().is_binary() && !utf8
     let quote = rn.source.Quote.of_bytes(preferred, binary)
     let message = "Use `${quote.text}` instead."
     // `corrector.replace(offense_range, preferred)`, tagged with the
-    // replacement's encoding where it has non-ASCII text: a UTF-8 one
-    // makes upstream's `TreeRewriter#process` raise next to raw high
-    // bytes of a binary source.
-    let encoding = if utf8 { Option.Some(rn.corrector.RubyEncoding.Utf8) } else if binary && !rs.bytes.is_ascii(preferred) { Option.Some(rn.corrector.RubyEncoding.Binary) } else { Option<rn.corrector.RubyEncoding>.None }
-    let corrector = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-    let _ = match encoding {
-        .Some(enc) => corrector.replace_encoded(begin, end, preferred, enc)
-        .None => corrector.replace(begin, end, preferred)
+    // replacement's encoding where it has non-ASCII text: a UTF-8 one makes
+    // upstream's `TreeRewriter#process` raise next to raw high bytes of a
+    // binary source.
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = if utf8 {
+        corrector.replace_encoded(begin, end, preferred, .Utf8)
+    } else if binary && !std.bytes.is_ascii(preferred) {
+        corrector.replace_encoded(begin, end, preferred, .Binary)
+    } else {
+        corrector.replace(begin, end, preferred)
     }
-    let offense = rn.offense.Offense { correctable: true, corrector: Option.Some(move corrector), ..rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None) }.with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY))
-    self_.offenses.push(move offense)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_with(move corrector)
+    .Some(offense.with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY)))
 }
 
-/// `extracts_hash_subset?`; `None` when upstream raises.
-pub fn Walker.extracts_hash_subset(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, m: Matched) -> Option<bool> needs { rn.cops.Report } {
-    let method = m.send.name()
-    let method = method.as_slice()
-    let supported: [[u8]] = if self__cx.cfg.active_support { AS_SUBSET_METHODS } else { SUBSET_METHODS }
-    if !rs.seq.contains(supported, method) { return .Some(false) }
-    match self_.range_include(self__cx, m.send) {
-        .None => {
-            self_.no_method_error(self__cx, node)
-            return .None
-        }
-        .Some(true) => return .Some(false)
-        .Some(false) => {}
-    }
-    .Some(match method {
-        k24_ if (k24_ == b"include?" || k24_ == b"exclude?") => self_.slices_key(self__cx, m, false)
-        k25_ if k25_ == b"in?" => self_.slices_key(self__cx, m, true)
-        _ => true
-    })
+priv fn report_crash(file: rn.cops.FileContext, call: prism.CallNode, class: str, message: str) needs { rn.cops.Report } {
+    let begin = call.location().start()
+    let line = rn.cops.util.line0(file.source, begin) + 1
+    let column = rn.cops.util.column(file.source, begin)
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
 }
 
-/// `range_include?`; `None` for `nil.begin_type?`.
-pub fn Walker.range_include(self_: Walker, self__cx: WalkerCx, send: prism.CallNode) -> Option<bool> {
-    if first_arg(send).as_range_node().is_some() { return .Some(true) }
-    let receiver = send.receiver()
+/// `range_include?`: whether the test is against a range, parentheses (a
+/// Parser `begin`) looked through; `None` for `nil.begin_type?`.
+priv fn tests_range(found: SubsetTest) -> Option<bool> {
+    if found.argument.kind() == .RangeNode { return .Some(true) }
+    let node = found.send.receiver()?
     loop {
-        let r = (match receiver { .Some(t26_) => t26_, .None => return .None })
-        match begin_first_child(r) {
-            .Some(child) => { receiver = child }
-            .None => return .Some(r.as_range_node().is_some())
+        let .Some(parentheses) = node.as_parentheses_node() else { return .Some(node.kind() == .RangeNode) }
+        let body = parentheses.body()?
+        node = match body.as_statements_node() {
+            .Some(statements) => statements.body().first()?
+            .None => body
         }
     }
 }
 
-pub fn Walker.no_method_error(self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.cops.Report } {
-    self_.error_at(self__cx, node, "NoMethodError", "undefined method `begin_type?' for nil")
+priv fn source_is(source: rn.source.SourceFile, node: prism.Node, name: [u8]) -> bool {
+    let loc = node.location()
+    let text = std.bytes.of_str(source.text(loc.start(), loc.end()))
+    text[..] == name
 }
 
-/// `to_single_quoted`'s `gsub` on a `str` value that is invalid UTF-8.
-pub fn Walker.invalid_byte_sequence(self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.cops.Report } {
-    self_.error_at(self__cx, node, "ArgumentError", "invalid byte sequence in UTF-8")
+/// `slices_key?`: a membership test must be about the key.
+priv fn slices_key(source: rn.source.SourceFile, found: SubsetTest, method: [u8]) -> bool {
+    let is_in = method == b"in?"
+    if !is_in && method != b"include?" && method != b"exclude?" { return true }
+    let .Some(receiver) = found.send.receiver() else { return false }
+    if reads_local(receiver, found.value_name) || reads_local(found.argument, found.value_name) { return false }
+    source_is(source, if is_in { receiver } else { found.argument }, found.key_name)
 }
 
-pub fn Walker.error_at(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, class: str, message: str) needs { rn.cops.Report } {
-    let src = self__cx.file.source
-    let begin = node.location().start()
-    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, begin) + 1), column: Option.Some(rn.cops.util.column(src, begin)), class: class.clone(), message: message.clone() })
+/// The side of the test that is not the key.
+priv fn except_key(source: rn.source.SourceFile, found: SubsetTest) -> prism.Node {
+    match found.send.receiver() {
+        .Some(receiver) if !source_is(source, receiver, found.key_name) => receiver
+        _ => found.argument
+    }
+}
+
+/// `semantically_slice_method?` = `!semantically_except_method?`.
+priv fn semantically_slice_method(method: [u8], operator: [u8], negated: bool) -> bool {
+    let rejects = method == b"reject"
+    if operator == b"eql?" && rejects { return false }
+    if rejects && operator == b"==" { return false }
+    if !rejects && operator == b"!=" { return false }
+    let wants_exclude = if rejects { negated } else { !negated }
+    let membership = if wants_exclude { operator == b"exclude?" } else { operator == b"include?" || operator == b"in?" }
+    !membership
 }
 
 /// `n.source` as bytes of Parser's buffer (raw in a binary source).
-pub fn Walker.source_bytes(self_: Walker, self__cx: WalkerCx, n: prism.Node) -> Vec<u8> {
-    let (b, e) = range(n)
-    let out: Vec<u8> = Vec.new()
-    self__cx.file.source.buffer_bytes(b, e, mut out)
-    out
+priv fn source_bytes(source: rn.source.SourceFile, node: prism.Node) -> Vec<u8> {
+    let out: Vec<u8> = []
+    source.buffer_bytes(node.location().start(), node.location().end(), mut out)
+    move out
 }
 
-pub fn Walker.source(self_: Walker, self__cx: WalkerCx, n: prism.Node) -> str {
-    let (b, e) = range(n)
-    self__cx.file.source.text(b, e).clone()
-}
-
-pub fn Walker.slices_key(self_: Walker, self__cx: WalkerCx, m: Matched, receiver: bool) -> bool {
-    let recv = rs.opt.unwrap(m.send.receiver())
-    let arg = first_arg(m.send)
-    if is_lvar(recv, m.value_name) || is_lvar(arg, m.value_name) { return false }
-    let n = if receiver { recv } else { arg }
-    rs.text.bytes(self_.source(self__cx, n)) == m.key_name
-}
-
-pub fn Walker.except_key(self_: Walker, self__cx: WalkerCx, m: Matched) -> prism.Node {
-    let lhs = rs.opt.unwrap(m.send.receiver())
-    if rs.text.bytes(self_.source(self__cx, lhs)) == m.key_name { first_arg(m.send) } else { lhs }
-}
-
-/// The key source, and whether it is a UTF-8 string with non-ASCII
-/// text (else it is in the source's encoding: binary in a binary
-/// source). `None` when upstream raises (a cop error is recorded).
-pub fn Walker.except_key_source(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, key: prism.Node) -> Option<(Vec<u8>, bool)> needs { prism.C, rn.cops.Report } {
-    if key.as_array_node() is .Some(a) {
-        let open = (match a.opening_loc() { .Some(o) => o.as_slice(), .None => b"" })
-        let percent = open.starts_with(b"%")
-        let interpolating = open.starts_with(b"%W")
-        let parts: Vec<(Vec<u8>, bool)> = (match ({
-            let o29_: Vec<(Vec<u8>, bool)> = []
-            let bad30_ = false
-            for e in a.elements().iter() {
-                let x28_ = ({
-                    if percent { self_.decorate_source(self__cx, node, e, interpolating) } else { Option.Some((self_.source_bytes(self__cx, e), false)) }
-                })
-                let .Some(y_) = x28_ else {
-                    bad30_ = true
-                    break
-                }
-                o29_.push(y_)
-            }
-            if bad30_ { Option<Vec<(Vec<u8>, bool)>>.None } else { Option<Vec<(Vec<u8>, bool)>>.Some(o29_) }
-        }) { .Some(t27_) => t27_, .None => return .None })
-        return self_.join(self__cx, node, parts)
+/// The key source, and whether it is a UTF-8 string with non-ASCII text (else
+/// it is in the source's encoding: binary in a binary source). `None` when
+/// upstream raises (a cop error is recorded).
+priv fn except_key_source(file: rn.cops.FileContext, call: prism.CallNode, key: prism.Node) -> Option<(Vec<u8>, bool)> needs { prism.C, rn.cops.Report } {
+    let .Some(array) = key.as_array_node() else {
+        let out: Vec<u8> = []
+        if !is_literal(key) { out.push('*') }
+        out.push_bytes(source_bytes(file.source, key))
+        return .Some((move out, false))
     }
-    let out: Vec<u8> = Vec.new()
-    if !is_literal(key) { out.push('*') }
-    rs.bytes.extend(mut out, self_.source_bytes(self__cx, key))
-    .Some((out, false))
+    let opening: [u8] = match array.opening_loc() {
+        .Some(loc) => loc.as_slice()
+        .None => b""
+    }
+    let percent = opening.starts_with(b"%")
+    let interpolating = opening.starts_with(b"%W")
+    let elements = array.elements()
+    let parts: Vec<(Vec<u8>, bool)> = Vec.with_capacity(elements.len())
+    for i in 0..elements.len() {
+        if percent {
+            parts.push(decorate_source(file, call, elements.at(i), interpolating)?)
+        } else {
+            parts.push((source_bytes(file.source, elements.at(i)), false))
+        }
+    }
+    join(file, call, parts)
 }
 
-/// `Array#join(', ')` of the parts: in a binary source, a UTF-8 part
-/// and a binary part that both have non-ASCII bytes are incompatible
-/// (`Encoding.CompatibilityError`, naming the first non-ASCII part's
-/// encoding, then the other's).
-pub fn Walker.join(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, parts: [(Vec<u8>, bool)]) -> Option<(Vec<u8>, bool)> needs { rn.cops.Report } {
-    let first: Option<bool> = Option<bool>.None
-    for (bytes, utf8) in parts {
-        if rs.bytes.is_ascii(bytes) { continue }
+/// `Array#join(', ')` of the parts: in a binary source, a UTF-8 part and a
+/// binary part that both have non-ASCII bytes are incompatible
+/// (`Encoding.CompatibilityError`, naming the first non-ASCII part's encoding,
+/// then the other's).
+priv fn join(file: rn.cops.FileContext, call: prism.CallNode, parts: [(Vec<u8>, bool)]) -> Option<(Vec<u8>, bool)> needs { rn.cops.Report } {
+    let first: Option<bool> = .None
+    let joined: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 { joined.push_bytes(b", ") }
+        joined.push_bytes(parts[i].0)
+        if std.bytes.is_ascii(parts[i].0) { continue }
+        let utf8 = parts[i].1
         match first {
-            .None => { first = Option.Some(utf8) }
-            .Some(f) if f != utf8 => {
-                let message = "incompatible character encodings: ${join_name(f)} and ${join_name(utf8)}"
-                self_.error_at(self__cx, node, "Encoding::CompatibilityError", message)
+            .None => { first = .Some(utf8) }
+            .Some(before) if before != utf8 => {
+                let message = "incompatible character encodings: ${encoding_name(before)} and ${encoding_name(utf8)}"
+                report_crash(file, call, "Encoding::CompatibilityError", message)
                 return .None
             }
             .Some(_) => {}
         }
     }
-    let joined: Vec<u8> = []
-    for i in 0..parts.len() {
-        if i > 0 { joined.push_bytes(b", ") }
-        joined.push_bytes(parts[i].0)
-    }
-    .Some((joined, first == Option.Some(true)))
+    .Some((move joined, first == Option.Some(true)))
 }
 
-pub fn Walker.decorate_source(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, v: prism.Node, interpolating: bool) -> Option<(Vec<u8>, bool)> needs { prism.C, rn.cops.Report } {
-    let src = self__cx.file.source.raw
-    let s = self_.source_bytes(self__cx, v)
-    if v.as_symbol_node() is .Some(sym) {
-        if symbol_is_sym(src, sym) { return decorate_source_wrap(s, b":", b"") }
-        return decorate_source_wrap(s, b":\"", b"\"")
-    }
-    if v.as_interpolated_symbol_node().is_some() { return decorate_source_wrap(s, b":\"", b"\"") }
-    if v.as_string_node() is .Some(st) {
-        if string_is_str(src, st) {
-            let .Some(value) = self_.parser_str_value(self__cx, st, interpolating) else {
-                self_.invalid_byte_sequence(self__cx, node)
-                return .None
-            }
-            // `to_single_quoted`: `'` and `\` are ASCII, so a bytewise
-            // escape is the same as Ruby's per-character `gsub`.
-            let out: Vec<u8> = ['\'']
-            for b in value {
-                if b == '\'' || b == '\\' { out.push('\\') }
-                out.push(b)
-            }
-            out.push('\'')
-            // Only `%W` reads `\u` as an escape; `%w` keeps it literally.
-            let utf8 = interpolating && !rs.bytes.is_ascii(value) && self_.parser_utf8_value(self__cx, st)
-            return .Some((out, utf8))
-        }
-        return decorate_source_wrap(s, b"\"", b"\"")
-    }
-    if v.as_interpolated_string_node().is_some() { return decorate_source_wrap(s, b"\"", b"\"") }
-    decorate_source_wrap(s, b"'", b"'")
+priv fn encoding_name(utf8: bool) -> view str { if utf8 { "UTF-8" } else { "ASCII-8BIT" } }
+
+priv fn wrapped(before: [u8], source: [u8], after: [u8]) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    out.push_bytes(before)
+    out.push_bytes(source)
+    out.push_bytes(after)
+    (move out, false)
 }
 
-/// Whether Parser (`parser_whitequark`) gives a binary source's `str`
-/// a UTF-8 value: when a `\u` escape in it is non-ASCII (with a raw or
-/// `\x` high byte too, Parser fails to lex the file). Prism's
-/// translation keeps every value binary.
-pub fn Walker.parser_utf8_value(self_: Walker, self__cx: WalkerCx, st: prism.StringNode) -> bool {
-    self_.whitequark && self__cx.file.source.encoding().is_binary() && non_ascii_u_escape(st.content_loc().as_slice())
+/// `decorate_source` for an element of a percent literal.
+priv fn decorate_source(file: rn.cops.FileContext, call: prism.CallNode, element: prism.Node, interpolating: bool) -> Option<(Vec<u8>, bool)> needs { prism.C, rn.cops.Report } {
+    let source = source_bytes(file.source, element)
+    if element.as_symbol_node() is .Some(symbol) {
+        if symbol_is_sym(file.source.raw, symbol) { return .Some(wrapped(b":", source, b"")) }
+        return .Some(wrapped(b":\"", source, b"\""))
+    }
+    if element.kind() == .InterpolatedSymbolNode { return .Some(wrapped(b":\"", source, b"\"")) }
+    if element.kind() == .InterpolatedStringNode { return .Some(wrapped(b"\"", source, b"\"")) }
+    let .Some(string) = element.as_string_node() else { return .Some(wrapped(b"'", source, b"'")) }
+    if !string_is_str(file.source.raw, string) { return .Some(wrapped(b"\"", source, b"\"")) }
+    let .Some(value) = parser_str_value(file.source, string, interpolating) else {
+        // `to_single_quoted`'s `gsub` on an invalid UTF-8 value.
+        report_crash(file, call, "ArgumentError", "invalid byte sequence in UTF-8")
+        return .None
+    }
+    // `to_single_quoted`: the quote and backslash are ASCII, so a bytewise
+    // escape is the same as Ruby's per-character `gsub`.
+    let out: Vec<u8> = ['\'']
+    for b in value {
+        if b == '\'' || b == '\\' { out.push('\\') }
+        out.push(b)
+    }
+    out.push('\'')
+    .Some((move out, gets_utf8_value(file, string, interpolating, value)))
+}
+
+/// Only `%W` reads a u-escape; `%w` keeps it literally. Parser
+/// (parser_whitequark) then gives a binary source's `str` a UTF-8 value when
+/// the escape is non-ASCII (with a raw or hex-escaped high byte too, it fails
+/// to lex the file); Prism's translation keeps every value binary.
+priv fn gets_utf8_value(file: rn.cops.FileContext, string: prism.StringNode, interpolating: bool, value: [u8]) -> bool {
+    if !interpolating || std.bytes.is_ascii(value) || !file.source.encoding().is_binary() { return false }
+    file.config.parser_engine() == "parser_whitequark" && non_ascii_u_escape(string.content_loc().as_slice())
 }
 
 /// The value of a `%w`/`%W` element `str` as Parser gives it: Parser
-/// transcodes the source to UTF-8 before lexing, so literal characters
-/// come out in UTF-8 while escapes (`\xE9`, `\u00E9`) keep their bytes.
-/// A binary source keeps every byte. `None` when a UTF-8 value is
-/// invalid (`gsub` raises on it).
-pub fn Walker.parser_str_value(self_: Walker, self__cx: WalkerCx, st: prism.StringNode, interpolating: bool) -> Option<Vec<u8>> needs { prism.C } {
-    let source = self__cx.file.source
-    let enc = source.encoding()
-    let raw = st.unescaped()
-    if enc.is_binary() {
-        // An `ASCII-8BIT` value: `gsub` never raises on it.
-        return .Some(raw.to_vec())
+/// transcodes the source to UTF-8 before lexing, so literal characters come
+/// out in UTF-8 while escapes (hex and u-escapes) keep their bytes. A binary
+/// source keeps every byte. `None` when a UTF-8 value is invalid (`gsub`
+/// raises on it).
+priv fn parser_str_value(source: rn.source.SourceFile, string: prism.StringNode, interpolating: bool) -> Option<Vec<u8>> needs { prism.C } {
+    let encoding = source.encoding()
+    let raw = string.unescaped()
+    // An `ASCII-8BIT` value: `gsub` never raises on it.
+    if encoding.is_binary() { return .Some(raw.to_vec()) }
+    if std.text.eq_ignore_ascii_case(encoding.name, "UTF-8") {
+        return if std.bytes.is_valid_utf8(raw) { .Some(raw.to_vec()) } else { .None }
     }
-    if rs.text.eq_ignore_ascii_case(enc.name, "UTF-8") {
-        return (match rs.bytes.utf8(raw) { .Some(_) => Option<Vec<u8>>.Some(raw.to_vec()), .None => Option<Vec<u8>>.None })
-    }
-    let content = st.content_loc().as_slice()
-    // Without escapes the value is the literal characters; `%w` escapes
-    // only yield ASCII.
-    if !interpolating || !rs.seq.contains(content, '\\') {
-        return .Some(std.bytes.of_str(source.decode_bytes(raw).clone()))
+    let content = string.content_loc()
+    // Without escapes the value is the literal characters; `%w` escapes only
+    // yield ASCII.
+    if !interpolating || !std.slice.any(content.as_slice(), { c => c == '\\' }) {
+        return .Some(std.bytes.of_str(source.decode_bytes(raw)))
     }
     // Rebuild the element as a double-quoted literal from the transcoded
-    // source (CRLF as LF, as Parser's buffer holds it) and let Prism
-    // unescape it. In `%W` an escaped newline stays in the word, where a
-    // double-quoted string drops it as a line continuation: spell it `\n`.
-    let (cb, ce) = (st.content_loc().start().to_u32(), st.content_loc().end().to_u32())
-    let decoded: Vec<u8> = Vec.new()
-    source.buffer_bytes(cb.to_u64(), ce.to_u64(), mut decoded)
-    let lit = b"\"".to_vec()
-    let bytes = rs.iter(decoded)
-    while bytes.next() is .Some(b) {
-        match b {
-            '\\' => {
-                lit.push(b)
-                match bytes.next() {
-                    .Some('\n') => lit.push('n')
-                    .Some(n) => lit.push(n)
-                    .None => {}
-                }
-            }
-            '"' => rs.bytes.extend(mut lit, b"\\\"")
-            _ => lit.push(b)
-        }
-    }
-    lit.push('"')
-    let parsed = prism.parse_latest(lit)
-    let value = (match (match (match parsed.node().as_program_node() { .Some(p) => p.statements().body().first(), .None => Option<prism.Node>.None }) { .Some(n) => (match n.as_string_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None }), .None => Option<Vec<u8>>.None }) { .Some(t33_) => t33_, .None => return .None })
-    if rs.bytes.utf8(value).is_none() { return .None }
-    .Some(move value)
+    // source (CRLF as LF, as Parser's buffer holds it) and let Prism unescape
+    // it.
+    let decoded: Vec<u8> = []
+    source.buffer_bytes(content.start(), content.end(), mut decoded)
+    let parsed = prism.parse_latest(double_quoted(decoded))
+    let statement = parsed.node().as_program_node()?.statements().body().first()?
+    let value = statement.as_string_node()?.unescaped()
+    if !std.bytes.is_valid_utf8(value) { return .None }
+    .Some(value.to_vec())
 }
 
-/// Whether `content` (a literal's source) has a `\u` escape of a
-/// non-ASCII character (`\u00e9`, `\u{41 e9}`).
-pub fn non_ascii_u_escape(content: [u8]) -> bool {
+/// The content of a `%W` word as a double-quoted literal. An escaped newline
+/// stays in the word, where a double-quoted string drops it as a line
+/// continuation: spell it as the newline escape.
+priv fn double_quoted(content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['"']
+    let i: u64 = 0
+    while i < content.len() {
+        let b = content[i]
+        i += 1
+        if b == '\\' {
+            out.push(b)
+            if i < content.len() {
+                out.push(if content[i] == '\n' { 'n' } else { content[i] })
+                i += 1
+            }
+        } else {
+            if b == '"' { out.push('\\') }
+            out.push(b)
+        }
+    }
+    out.push('"')
+    move out
+}
+
+/// Whether `content` (a literal's source) has a u-escape of a non-ASCII
+/// character, in either its four-digit or its braced form.
+priv fn non_ascii_u_escape(content: [u8]) -> bool {
     let i: u64 = 0
     while i < content.len() {
         if content[i] != '\\' {
             i += 1
             continue
         }
-        if rs.seq.get(content, i + 1) != Option.Some('u') {
+        if i + 1 >= content.len() || content[i + 1] != 'u' {
             i += 2
             continue
         }
         i += 2
-        if rs.seq.get(content, i) == Option.Some('{') {
-            let end = (match ({
-                let o37_: Option<u64> = .None
-                let i38_: u64 = 0
-                for x36_ in content[i..] {
-                    let b = x36_
-                    if (b == '}') {
-                        o37_ = .Some(i38_)
-                        break
-                    }
-                    i38_ += 1
-                }
-                o37_
-            }) { .Some(p) => i + p, .None => content.len() })
-            let codes = content[i + 1..end]
-            if ({
-                let o40_ = false
-                for q41_ in rs.bytes.split(codes, { b => rs.byte.is_ascii_whitespace(b) }) {
-                    let c = q41_
-                    if !(!c.is_empty()) { continue }
-                    let x39_ = q41_
-                    let c = x39_
-                    if ((match non_ascii_u_escape_hex(c) { .Some(c) => c >= 0x80, .None => false })) {
-                        o40_ = true
-                        break
-                    }
-                }
-                o40_
-            }) { return true }
+        if i < content.len() && content[i] == '{' {
+            let end = i
+            while end < content.len() && content[end] != '}' { end += 1 }
+            let from = i + 1
+            for p in from..=end {
+                if p < end && !std.text.is_ascii_space(content[p]) { continue }
+                if p > from && is_non_ascii_code(content[from..p]) { return true }
+                from = p + 1
+            }
             i = end
         } else {
-            let end = std.num.min((i + 4), content.len())
-            if (match non_ascii_u_escape_hex(content[i..end]) { .Some(c) => c >= 0x80, .None => false }) { return true }
+            let end = std.num.min(i + 4, content.len())
+            if is_non_ascii_code(content[i..end]) { return true }
             i = end
         }
     }
     false
 }
 
-/// Parser's `literal?` (`LITERALS`).
-pub fn is_literal(n: prism.Node) -> bool {
-    n.as_string_node().is_some() || n.as_interpolated_string_node().is_some() || n.as_x_string_node().is_some() || n.as_interpolated_x_string_node().is_some() || n.as_integer_node().is_some() || n.as_float_node().is_some() || n.as_rational_node().is_some() || n.as_imaginary_node().is_some() || n.as_symbol_node().is_some() || n.as_interpolated_symbol_node().is_some() || n.as_array_node().is_some() || n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some() || n.as_regular_expression_node().is_some() || n.as_interpolated_regular_expression_node().is_some() || n.as_true_node().is_some() || n.as_false_node().is_some() || n.as_nil_node().is_some() || n.as_range_node().is_some() || n.as_source_file_node().is_some() || n.as_source_line_node().is_some()
+/// Whether `hex` is a code point of 0x80 or more (`Integer(hex, 16)`).
+priv fn is_non_ascii_code(hex: [u8]) -> bool {
+    let digits = if hex.starts_with(b"+") { hex[1..] } else { hex }
+    let value: u64 = 0
+    for b in digits {
+        if !std.text.is_ascii_hexdigit(b) { return false }
+        let digit = if std.text.is_ascii_digit(b) { b - '0' } else { std.text.ascii_lower(b) - 'a' + 10 }
+        value = std.num.min(value * 16 + digit.to_u64(), 0x100000000)
+    }
+    value >= 0x80 && value <= 0xffffffff
 }
 
-pub fn safe_to_register_offense(m: Matched, key: prism.Node, src: [u8]) -> bool {
-    if match (m.body.name().as_slice()) {
-        k42_ if (k42_ == b"==" || k42_ == b"!=") => true
+/// Parser's `literal?` (`LITERALS`).
+priv fn is_literal(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .IntegerNode | .FloatNode
+        | .RationalNode | .ImaginaryNode | .SymbolNode | .InterpolatedSymbolNode | .ArrayNode | .HashNode | .KeywordHashNode
+        | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .TrueNode | .FalseNode | .NilNode | .RangeNode
+        | .SourceFileNode | .SourceLineNode => true
         _ => false
-    } { is_sym_or_str(src, key) } else { true }
+    }
 }
 
 /// Parser `str` or `sym` (not `dstr`/`dsym`).
-pub fn is_sym_or_str(src: [u8], n: prism.Node) -> bool {
-    if n.as_source_file_node().is_some() { return true }
-    if n.as_string_node() is .Some(s) { return string_is_str(src, s) }
-    if n.as_symbol_node() is .Some(s) { return symbol_is_sym(src, s) }
+priv fn is_sym_or_str(source: [u8], node: prism.Node) -> bool {
+    if node.kind() == .SourceFileNode { return true }
+    if node.as_string_node() is .Some(string) { return string_is_str(source, string) }
+    if node.as_symbol_node() is .Some(symbol) { return symbol_is_sym(source, symbol) }
     false
 }
 
 /// Whether a `StringNode` is a Parser `str` (not a `dstr`).
-pub fn string_is_str(src: [u8], s: prism.StringNode) -> bool {
-    let .Some(open) = s.opening_loc() else { return true }
-    let open = open.as_slice()
-    let cl = s.content_loc()
-    let (cb, ce) = (cl.start(), cl.end())
-    if open.starts_with(b"<<") {
-        return ({
-            let o44_: u64 = 0
-            for q45_ in src[cb..ce] {
-                let b = q45_
-                if !(b == '\n') { continue }
-                o44_ += 1
-            }
-            o44_
-        }) == 1
-    }
-    if open == b"?" { return true }
-    let interpolating = !(open == b"'" || open.starts_with(b"%q"))
-    if rn.cops.style_string_literals.line_chunks(src, cb, ce, interpolating).len() > 1 { return false }
-    !(open.starts_with(b"%") && s.unescaped().is_empty())
+priv fn string_is_str(source: [u8], string: prism.StringNode) -> bool {
+    let .Some(opening) = string.opening_loc() else { return true }
+    let opening = opening.as_slice()
+    let content = string.content_loc()
+    if opening.starts_with(b"<<") { return std.bytes.count_byte(content.as_slice(), '\n') == 1 }
+    if opening == b"?" { return true }
+    let interpolating = opening != b"'" && !opening.starts_with(b"%q")
+    if rn.cops.style_string_literals.line_chunks(source, content.start(), content.end(), interpolating).len() > 1 { return false }
+    !(opening.starts_with(b"%") && string.unescaped().is_empty())
 }
 
 /// Whether a `SymbolNode` is a Parser `sym` (not a `dsym`).
-pub fn symbol_is_sym(src: [u8], s: prism.SymbolNode) -> bool {
-    if s.unescaped().is_empty() { return false }
-    let interpolating = (match s.opening_loc() { .Some(o) => o.as_slice().ends_with(b"\""), .None => false })
-    let vl = s.content_loc()
-    let (vb, ve) = (vl.start(), vl.end())
-    rn.cops.style_string_literals.line_chunks(src, vb, ve, interpolating).len() == 1
-}
-
-/// `semantically_slice_method?` = `!semantically_except_method?`.
-pub fn semantically_slice_method(node: prism.CallNode, m: Matched) -> bool {
-    let negated = m.body.name().as_slice() == b"!"
-    let body = m.send.name()
-    let body = body.as_slice()
-    let except = if node.name().as_slice() == b"reject" {
-        body == b"==" || body == b"eql?" || semantically_slice_method_included(body, negated)
-    } else {
-        body == b"!=" || semantically_slice_method_included(body, !negated)
+priv fn symbol_is_sym(source: [u8], symbol: prism.SymbolNode) -> bool {
+    if symbol.unescaped().is_empty() { return false }
+    let interpolating = match symbol.opening_loc() {
+        .Some(opening) => opening.as_slice().ends_with(b"\"")
+        .None => false
     }
-    !except
-}
-
-pub fn join_name(u: bool) -> view str { if u { "UTF-8" } else { "ASCII-8BIT" } }
-
-pub fn decorate_source_wrap(s: Vec<u8>, pre: [u8], post: [u8]) -> Option<(Vec<u8>, bool)> { Option.Some((rs.bytes.concat([pre, s, post]), false)) }
-
-pub fn non_ascii_u_escape_hex(b: [u8]) -> Option<u32> { rs.num.parse_radix_u32((match rs.bytes.utf8(b) { .Some(s) => s, .None => return .None }), 16) }
-
-pub fn semantically_slice_method_included(body: [u8], negated: bool) -> bool {
-    if negated { body == b"exclude?" } else { body == b"include?" || body == b"in?" }
+    let content = symbol.content_loc()
+    rn.cops.style_string_literals.line_chunks(source, content.start(), content.end(), interpolating).len() == 1
 }

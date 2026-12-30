@@ -4,57 +4,49 @@ pub const COP_NAME: str = "Style/ClassVars"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleClassVars), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, corpus (own and default config), edge cases (op/or/and assignments, multiple assignment, for, rescue, &., &blk, splat, heredoc, keyword hash); no options, no autocorrect" }
 
-@derive(Copy)
-pub struct ClassVars {
+const ASSIGNMENTS: [prism.Kind; 5] = [.ClassVariableWriteNode, .ClassVariableOperatorWriteNode, .ClassVariableOrWriteNode, .ClassVariableAndWriteNode, .ClassVariableTargetNode]
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleClassVars(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn ClassVars.name(self_: ClassVars) -> str from {} { COP_NAME }
-
-pub fn ClassVars.configure(self_: ClassVars, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleClassVarsCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Visitor { offenses: [] }, VisitorCx { src: file.source.raw })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.ClassVariableWriteNode, prism.Kind.ClassVariableOperatorWriteNode, prism.Kind.ClassVariableOrWriteNode, prism.Kind.ClassVariableAndWriteNode, prism.Kind.ClassVariableTargetNode, prism.Kind.CallNode]) {
-        let node = nodes.node(id)
-        if node.as_class_variable_write_node() is .Some(n) { v.add(v_cx, n.name_loc()) } else if node.as_class_variable_operator_write_node() is .Some(n) { v.add(v_cx, n.name_loc()) } else if node.as_class_variable_or_write_node() is .Some(n) { v.add(v_cx, n.name_loc()) } else if node.as_class_variable_and_write_node() is .Some(n) { v.add(v_cx, n.name_loc()) } else if node.as_class_variable_target_node() is .Some(n) { v.add(v_cx, n.location()) } else if node.as_call_node() is .Some(n) { v.on_call(v_cx, n) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for kind in ASSIGNMENTS {
+        for id in nodes.ids_of(kind) {
+            if name_range(nodes.node(id)) is .Some((begin, end)) { offenses.push(class_var_offense(begin, end, file.source.raw)) }
+        }
     }
-    v.offenses
-}
-
-/// What [Visitor] reads but never changes.
-@derive(Copy)
-pub struct VisitorCx {
-    src: [u8]
-}
-
-pub struct Visitor {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `add_offense(range, message: format(MSG, class_var: text))`, where
-/// the text is the range's source (a `cvasgn` name is its source too).
-pub fn Visitor.add(mut self_: Visitor, self__cx: VisitorCx, loc: prism.Location) {
-    let (begin, end) = (loc.start(), loc.end())
-    // `add_offense` drops a second offense at one range.
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let text = std.text.from_utf8_lossy(self__cx.src[begin..end])
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Replace class var ${text} with a class instance var.", begin, end, Option<Vec<rn.offense.Edit>>.None))
-}
-
-pub fn Visitor.on_call(mut self_: Visitor, self__cx: VisitorCx, node: prism.CallNode) {
-    if node.name().as_slice() == b"class_variable_set" && !node.is_safe_navigation() {
-        let first = (match (match (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(n) => Option.Some(n.location()), .None => Option<prism.Location>.None }) { .Some(x2_) => Option.Some(x2_), .None => ({
-            (match (match node.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None }) { .Some(b) => Option.Some(b.location()), .None => Option<prism.Location>.None })
-        }) })
-        if first is .Some(loc) { self_.add(self__cx, loc) }
+    for (_, call) in nodes.calls() {
+        if set_name(call) is .Some(name) { offenses.push(class_var_offense(name.location().start(), name.location().end(), file.source.raw)) }
     }
+    move offenses
+}
+
+priv fn class_var_offense(begin: u64, end: u64, source: [u8]) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, "Replace class var ${std.text.from_utf8_lossy(source[begin..end])} with a class instance var.", begin, end)
+}
+
+/// The range of the name an assignment assigns to.
+priv fn name_range(node: prism.Node) -> Option<(u64, u64)> {
+    let name = match node.kind() {
+        .ClassVariableWriteNode => node.as_class_variable_write_node()?.name_loc()
+        .ClassVariableOperatorWriteNode => node.as_class_variable_operator_write_node()?.name_loc()
+        .ClassVariableOrWriteNode => node.as_class_variable_or_write_node()?.name_loc()
+        .ClassVariableAndWriteNode => node.as_class_variable_and_write_node()?.name_loc()
+        _ => node.location()
+    }
+    .Some((name.start(), name.end()))
+}
+
+/// The first argument (a `&block` is one) of a `class_variable_set`.
+priv fn set_name(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() != b"class_variable_set" || call.is_safe_navigation() { return .None }
+    if call.arguments() is .Some(arguments) { return arguments.arguments().first() }
+    let block = call.block()?
+    if block.kind() == .BlockArgumentNode { .Some(block) } else { .None }
 }

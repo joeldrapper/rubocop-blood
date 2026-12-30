@@ -1,0 +1,198 @@
+/// The Parser parent of a Prism node, for the cops that ask
+/// `value_used?` and the like of a call: a node's path is its ancestors and
+/// itself, outermost first, and a parent is the nearest of them that Parser
+/// has a node for.
+namespace rn.cops.util.parser_parent
+
+/// The path to node `id`: the nodes Prism's visitor enters, plus the
+/// statements, arguments, `else`, block-pass, splat, `rescue`, `ensure` and
+/// block nodes it reaches through typed fields.
+pub fn path_to(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<prism.Node> {
+    let ancestors = nodes.ancestors(id)
+    let path: Vec<prism.Node> = Vec.with_capacity(ancestors.len() + 1)
+    for i in 0..ancestors.len() {
+        let a = ancestors[ancestors.len() - 1 - i]
+        let node = nodes.node(a)
+        if nodes.entered(a) || (typed_field(node.kind()) && !repeats(path, node)) { path.push(node) }
+    }
+    path.push(nodes.node(id))
+    move path
+}
+
+priv fn typed_field(kind: prism.Kind) -> bool {
+    match kind {
+        .StatementsNode | .ArgumentsNode | .ElseNode | .BlockArgumentNode | .SplatNode | .RescueNode | .EnsureNode | .BlockNode => true
+        _ => false
+    }
+}
+
+priv fn repeats(path: [prism.Node], node: prism.Node) -> bool { path.len() > 0 && same(path[path.len() - 1], node) }
+
+/// Whether `a` and `b` are the same node.
+pub fn same(a: prism.Node, b: prism.Node) -> bool {
+    let x = a.location()
+    let y = b.location()
+    x.start() == y.start() && x.end() == y.end() && a.kind() == b.kind()
+}
+
+/// A Parser parent, as `value_used?` and its users see it.
+@derive(Copy)
+pub enum Parent {
+    /// `begin` (`last`: the node is its last child).
+    Begin { last: bool }
+    /// `kwbegin`.
+    KwBegin { last: bool }
+    /// Types whose `value_used?` is the parent's: `array`, `hash`, `pair`,
+    /// `dstr`, `dsym`, `regexp`, `xstr`, `defined?`, ranges, flip-flops,
+    /// `when`.
+    Through
+    For { body: bool }
+    /// `if` (`cond`: the node is the condition).
+    If { cond: bool }
+    Case { cond: bool }
+    While { cond: bool, post: bool }
+    AndOr
+    Lvasgn
+    /// The `send` or `csend` the path holds at this place.
+    Send
+    /// The `block` of the call before it in the path.
+    Block
+    /// The `send` Parser makes of an op-assign or masgn target: its
+    /// receiver, whether that is the node, and whether it is `[]=`.
+    Target { receiver: Option<prism.Node>, is_receiver: bool, writes: bool }
+    Other
+}
+
+/// The Parser parent of `path[i]`: its index in `path` (`None` for a parent
+/// outside it, a call's `block`) and kind; `None` at the root.
+pub fn parser_parent(path: [prism.Node], i: u64) -> Option<(Option<u64>, Parent)> {
+    let child = path[i]
+    if child.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() { return .Some((Option<u64>.None, Parent.Other)) }
+    let j = i
+    loop {
+        if j == 0 { return .None }
+        j -= 1
+        let p = path[j]
+        let kind: Parent = match p.kind() {
+            .StatementsNode => {
+                // One statement is no `begin`, and parentheses or a
+                // `begin` already stand for the one around several.
+                if p.as_statements_node()?.body().len() < 2 || (j > 0 && wraps_statements(path[j - 1])) { continue }
+                Parent.Begin { last: is_last(p.as_statements_node(), child) }
+            }
+            .ElseNode | .ArgumentsNode => continue
+            .ProgramNode => return .None
+            .ParenthesesNode => Parent.Begin { last: ends_parentheses(p.as_parentheses_node()?, child) }
+            .EmbeddedStatementsNode => Parent.Begin { last: is_last(p.as_embedded_statements_node()?.statements(), child) }
+            .BeginNode if pure_kwbegin(p) => Parent.KwBegin { last: is_last(p.as_begin_node()?.statements(), child) }
+            .AndNode | .OrNode => Parent.AndOr
+            .IfNode => Parent.If { cond: same(p.as_if_node()?.predicate(), child) }
+            .UnlessNode => Parent.If { cond: same(p.as_unless_node()?.predicate(), child) }
+            .WhileNode => {
+                let loop_node = p.as_while_node()?
+                Parent.While { cond: same(loop_node.predicate(), child), post: loop_node.is_begin_modifier() }
+            }
+            .UntilNode => {
+                let loop_node = p.as_until_node()?
+                Parent.While { cond: same(loop_node.predicate(), child), post: loop_node.is_begin_modifier() }
+            }
+            .CaseNode => Parent.Case { cond: is_node(p.as_case_node()?.predicate(), child) }
+            .ForNode => {
+                let body = match p.as_for_node()?.statements() {
+                    .Some(statements) => same(statements.as_node(), path[j + 1])
+                    .None => false
+                }
+                Parent.For { body }
+            }
+            .WhenNode | .ArrayNode | .HashNode | .KeywordHashNode | .AssocNode | .DefinedNode | .InterpolatedStringNode
+            | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedXStringNode | .RangeNode | .FlipFlopNode => Parent.Through
+            .LocalVariableWriteNode => Parent.Lvasgn
+            .CallNode => Parent.Send
+            .BlockNode => Parent.Block
+            _ => target_parent(p, path[j + 1], child)
+        }
+        return .Some((Option.Some(j), kind))
+    }
+}
+
+priv fn wraps_statements(n: prism.Node) -> bool {
+    n.kind() == .ParenthesesNode || n.kind() == .EmbeddedStatementsNode || pure_kwbegin(n)
+}
+
+priv fn pure_kwbegin(n: prism.Node) -> bool {
+    let .Some(b) = n.as_begin_node() else { return false }
+    b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none()
+}
+
+priv fn is_node(n: Option<prism.Node>, child: prism.Node) -> bool {
+    match n {
+        .Some(n) => same(n, child)
+        .None => false
+    }
+}
+
+priv fn is_last(statements: Option<prism.StatementsNode>, child: prism.Node) -> bool {
+    let .Some(statements) = statements else { return false }
+    is_node(statements.body().last(), child)
+}
+
+priv fn ends_parentheses(parentheses: prism.ParenthesesNode, child: prism.Node) -> bool {
+    let .Some(body) = parentheses.body() else { return false }
+    match body.as_statements_node() {
+        .Some(statements) => is_node(statements.body().last(), child)
+        .None => same(body, child)
+    }
+}
+
+/// The Parser parent of `child` under an op-assign or masgn target `p`
+/// (`below` is the Prism child of `p` on the path). `recv[args] op= v` reads
+/// with `:[]`; a masgn target writes with `:[]=`.
+priv fn target_parent(p: prism.Node, below: prism.Node, child: prism.Node) -> Parent {
+    if !is_target(p.kind()) { return Parent.Other }
+    let receiver = target_receiver(p)
+    let is_receiver = is_node(receiver, child)
+    if !is_receiver && below.kind() != .ArgumentsNode { return Parent.Other }
+    Parent.Target { receiver, is_receiver, writes: p.kind() == .IndexTargetNode }
+}
+
+priv fn is_target(kind: prism.Kind) -> bool {
+    match kind {
+        .CallOperatorWriteNode | .CallAndWriteNode | .CallOrWriteNode | .CallTargetNode | .IndexOperatorWriteNode
+        | .IndexAndWriteNode | .IndexOrWriteNode | .IndexTargetNode => true
+        _ => false
+    }
+}
+
+priv fn target_receiver(p: prism.Node) -> Option<prism.Node> {
+    match p.kind() {
+        .CallOperatorWriteNode => p.as_call_operator_write_node()?.receiver()
+        .CallAndWriteNode => p.as_call_and_write_node()?.receiver()
+        .CallOrWriteNode => p.as_call_or_write_node()?.receiver()
+        .CallTargetNode => .Some(p.as_call_target_node()?.receiver())
+        .IndexOperatorWriteNode => p.as_index_operator_write_node()?.receiver()
+        .IndexAndWriteNode => p.as_index_and_write_node()?.receiver()
+        .IndexOrWriteNode => p.as_index_or_write_node()?.receiver()
+        .IndexTargetNode => .Some(p.as_index_target_node()?.receiver())
+        _ => .None
+    }
+}
+
+/// `Node#value_used?` for `path[i]`.
+pub fn value_used(path: [prism.Node], i: u64) -> bool {
+    let .Some((j, kind)) = parser_parent(path, i) else { return false }
+    match kind {
+        .Through => used_at(path, j)
+        .Begin { last } | .KwBegin { last } => last && used_at(path, j)
+        .For { body } => !body || used_at(path, j)
+        .If { cond } | .Case { cond } => cond || used_at(path, j)
+        .While { cond, .. } => cond
+        .AndOr | .Lvasgn | .Send | .Block | .Target { .. } | .Other => true
+    }
+}
+
+priv fn used_at(path: [prism.Node], j: Option<u64>) -> bool {
+    match j {
+        .Some(j) => value_used(path, j)
+        .None => false
+    }
+}
