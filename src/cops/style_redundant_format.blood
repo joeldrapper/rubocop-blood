@@ -105,19 +105,8 @@ priv fn is_dstr(node: prism.Node) -> bool {
     node.kind() == .InterpolatedStringNode || (node.kind() == .StringNode && !is_parser_str(node))
 }
 
-/// A symbol literal that spans lines is a `dsym` to Parser.
-priv fn is_multiline_symbol(symbol: prism.SymbolNode) -> bool {
-    if symbol.opening_loc().is_none() { return false }
-    let content = symbol.content_loc().as_slice()
-    if content.is_empty() { return false }
-    // A newline that does not end the content.
-    std.bytes.find_byte(content, 0, content.len() - 1, '\n') != content.len() - 1
-}
-
 priv fn is_dsym(node: prism.Node) -> bool {
-    if node.kind() == .InterpolatedSymbolNode { return true }
-    let .Some(symbol) = node.as_symbol_node() else { return false }
-    is_multiline_symbol(symbol)
+    node.kind() == .InterpolatedSymbolNode || node.as_symbol_node() is .Some(symbol) && rn.cops.util.parser_literal.is_dsym(symbol)
 }
 
 priv fn Checker.on_send(checker: Checker, call: prism.CallNode) -> Result<Option<rn.offense.Offense>, rb.Crash> needs { prism.C } {
@@ -240,6 +229,10 @@ priv fn Checker.unnecessary_fields(checker: Checker, call: prism.CallNode, metho
         .Err(.Raise(crash)) => return .Err(crash.clone())
         .Err(.Arg) | .Err(.Unsupported) => return .Ok(.None)
     }
+    // So is the path outside a UTF-8 locale, in a UTF-8 source.
+    if utf8 && !checker.file.has_utf8_path && !std.bytes.is_ascii(formatted) && call.arguments() is .Some(given) && checker.names_file(given.as_node()) {
+        return .Err(rb.Crash.new("Encoding::CompatibilityError", "incompatible encoding regexp match (UTF-8 regexp with BINARY (ASCII-8BIT) string)"))
+    }
     // A binary source's literals are `ASCII-8BIT`: the result is never broken,
     // and `escape_control_chars` matches its UTF-8 regexp against the bytes as
     // they are.
@@ -253,6 +246,16 @@ priv fn Checker.unnecessary_fields(checker: Checker, call: prism.CallNode, metho
     }
     let replacement = checker.quote(body, call, node)
     .Ok(.Some(offense(call, method, move replacement, escaped_binary)))
+}
+
+/// Whether `node` holds a `__FILE__` whose path is not ASCII.
+priv fn Checker.names_file(checker: Checker, node: prism.Node) -> bool {
+    if std.bytes.is_ascii(checker.file.path) { return false }
+    let nodes = checker.file.nodes()
+    for id in node.index()..node.end() {
+        if nodes.node(id).kind() == .SourceFileNode { return true }
+    }
+    false
 }
 
 /// `splatted_arguments?`: a `splat`, or a `hash` holding a `kwsplat`
@@ -343,7 +346,7 @@ priv fn Checker.hash_entry(checker: Checker, hash: prism.Node, name: [u8]) -> Op
     for id in hash.index()..hash.end() {
         let .Some(pair) = nodes.node(id).as_assoc_node() else { continue }
         let .Some(key) = pair.key().as_symbol_node() else { continue }
-        if !is_multiline_symbol(key) && rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(checker.source, key) == name {
+        if !rn.cops.util.parser_literal.is_dsym(key) && rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(checker.source, key) == name {
             return .Some(pair.value().index())
         }
     }
@@ -452,7 +455,7 @@ priv fn Checker.is_forced_utf8(checker: Checker, node: prism.Node) -> bool {
 
 priv fn Checker.typed_value(checker: Checker, node: prism.Node) -> Result<rb.Val, rb.Crash> needs { prism.C } {
     let type_ = checker.type_of(node)
-    if type_ == .Dsym { return .Ok(.Str(checker.dsym_first_child(node))) }
+    if type_ == .Dsym { return .Ok(.Str(checker.dsym_first_child(node)?)) }
     if type_ == .Hash { return checker.hash_value(node) }
     if checker.is_rational_number(node) { return checker.rational_value(node) }
     if checker.is_complex_number(node) { return rb.kernel_complex(checker.text_bytes(node.location())) }
@@ -518,24 +521,25 @@ priv fn Checker.float_value(checker: Checker, node: prism.Node) -> f64 {
 }
 
 /// `dsym_node.children.first.source`: Parser's first child is the first line
-/// of the first part.
-priv fn Checker.dsym_first_child(checker: Checker, node: prism.Node) -> Vec<u8> {
+/// of the first part. `:""` has no children, so upstream raises.
+priv fn Checker.dsym_first_child(checker: Checker, node: prism.Node) -> Result<Vec<u8>, rb.Crash> {
     let begin: u64 = 0
     let end: u64 = 0
     if node.as_symbol_node() is .Some(symbol) {
+        if symbol.unescaped().is_empty() { return .Err(rb.Crash.new("NoMethodError", "undefined method `source' for nil")) }
         let content = symbol.content_loc()
         begin = content.start()
         end = content.end()
     } else {
-        let .Some(symbol) = node.as_interpolated_symbol_node() else { return [] }
-        let .Some(first) = symbol.parts().first() else { return [] }
-        if first.kind() != .StringNode { return checker.source_bytes(first) }
+        let .Some(symbol) = node.as_interpolated_symbol_node() else { return .Ok([]) }
+        let .Some(first) = symbol.parts().first() else { return .Ok([]) }
+        if first.kind() != .StringNode { return .Ok(checker.source_bytes(first)) }
         let location = first.location()
         begin = location.start()
         end = location.end()
     }
     let newline = std.bytes.find_byte(checker.source.raw, begin, end, '\n')
-    checker.buffer_bytes(begin, if newline + 1 < end { newline + 1 } else { end })
+    .Ok(checker.buffer_bytes(begin, if newline + 1 < end { newline + 1 } else { end }))
 }
 
 /// `hash_value`: `{pair.key.value => argument_value(pair.value)}`.
