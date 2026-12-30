@@ -140,8 +140,8 @@ still the fixed contract; how the program is built is not. Everywhere above,
 - **Regexps:** the same Oniguruma 6.9.10, vendored. Patterns that used Rust's
   `regex` crate run on it too (`src/regex/`).
 - **YAML:** libyaml, vendored.
-- **C in the project:** the five small files listed first in
-  `package.blood`; everything else outside `vendor/` is Blood.
+- **C in the project:** six small files outside `vendor/`, listed in
+  `package.blood`; the rest of the program is Blood.
 - **rubydex (decision of 2026-11-19) needs revisiting before Phase B.** It
   chose a Rust crate. From Blood the index can come from `rubydex`'s C
   interface (which needs a Rust toolchain to build) or be our own. Open until
