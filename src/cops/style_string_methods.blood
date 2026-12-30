@@ -4,21 +4,34 @@ pub const COP_NAME: str = "Style/StringMethods"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleStringMethods), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A difftests (corpus + spec mini corpus), fixtures with -a/-A for PreferredMethods default/override (to_sym: intern)/many keys (operators, unary, index []/[]=, setters, lambda, it, _1/_2/_9, non-ASCII names)/nil and false values/empty/integer value (cop error)/symbol key/non-hash, Safe and SafeAutoCorrect false, `call` with `a.()` (cop error), TargetRubyVersion 2.6/2.7/3.2/3.3/3.4 under parser_whitequark and parser_prism, csend, op-asgn/masgn/rescue/for targets, static-regexp `=~`, heredocs, dstr/xstr/dsym, CRLF, magic encoding and invalid UTF-8, disable directives; pre-2.7 `_1` as send fixed" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct StringMethods {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigLoader.default_configuration['Style/StringMethods']['PreferredMethods']`.
+    let defaults: [(view str, view str); 1] = [("intern", "to_sym")]
+    let preferred = rn.cops.style_string_methods.method_preference.preferred_methods(options.get("PreferredMethods"), defaults)?
+    let safe = rn.cops.util.safe_autocorrect.of(options)
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    let ruby = config.target_ruby_version()
+    .Ok(.StyleStringMethods(Box.new(Configured {
+        preferred,
+        safe,
+        legacy_static_regexp: whitequark && ruby < 3.3,
+        it_send: !config.it_block(),
+        numparam_send: ruby < 2.7,
+        fold_signed_numeric: whitequark,
+    })))
 }
 
 pub struct Configured {
-    /// `preferred_methods`: method name to preferred name.
+    /// `preferred_methods`: method names and the preferred ones.
     preferred: Vec<(Vec<u8>, str)>
     safe: bool
     /// The Parser version is below 33 (target Ruby < 3.3).
     legacy_static_regexp: bool
     /// A parameterless block's `it` is `(send nil :it)`: anything but
-    /// `Prism::Translation.Parser` for target Ruby 3.4+ (Prism parses it
-    /// as an `ItLocalVariableReadNode` regardless).
+    /// `Prism::Translation.Parser` for target Ruby 3.4+ (Prism parses it as an
+    /// `ItLocalVariableReadNode` regardless).
     it_send: bool
     /// A numbered parameter (`_1`..`_9`, Prism `LocalVariableReadNode`) is
     /// `(send nil :_1)`: Parser before Ruby 2.7 has no numbered parameters.
@@ -27,182 +40,119 @@ pub struct Configured {
     fold_signed_numeric: bool
 }
 
-pub fn StringMethods.name(self_: StringMethods) -> str from {} { COP_NAME }
-
-pub fn StringMethods.configure(self_: StringMethods, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigLoader.default_configuration['Style/StringMethods']['PreferredMethods']`.
-    let defaults: [(view str, view str); 1] = [("intern", "to_sym")]
-    let preferred = (match rn.cops.style_string_methods.method_preference.preferred_methods(cop_config.get("PreferredMethods"), defaults) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) })
-    .Ok(rn.cops.ConfiguredCop.StyleStringMethods(Box.new(Configured { preferred: preference_list(preferred), safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), legacy_static_regexp: config.parser_engine() == "parser_whitequark" && config.target_ruby_version() < 3.3, it_send: !config.it_block(), numparam_send: config.target_ruby_version() < 2.7, fold_signed_numeric: config.parser_engine() == "parser_whitequark" })))
+/// A send whose name has a preference.
+struct Preferred {
+    name: [u8]
+    prefer: str
+    /// Where the send's node starts.
+    start: u64
+    selector: Option<(u64, u64)>
 }
 
-pub fn StringMethods.native_autocorrect(self_: StringMethods) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    if self_.preferred.is_empty() { return [] }
-    let (finder, finder_cx) = (Finder { offenses: [], errors: [] }, FinderCx { cfg: self_ })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    if cop.preferred.is_empty() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    // Byte starts of the sends whose `on_send` raises upstream.
+    let raised: Vec<u64> = []
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode, prism.Kind.ItLocalVariableReadNode, prism.Kind.LocalVariableReadNode, prism.Kind.CallTargetNode]) {
-        match nodes.node(id) {
-            n if n.kind() == prism.Kind.CallNode => {
-                finder.on_call_node(finder_cx, rs.opt.unwrap(n.as_call_node()))
-            }
-            n if n.kind() == prism.Kind.CallOperatorWriteNode => {
-                finder.on_call_operator_write_node(finder_cx, rs.opt.unwrap(n.as_call_operator_write_node()))
-            }
-            n if n.kind() == prism.Kind.CallOrWriteNode => {
-                finder.on_call_or_write_node(finder_cx, rs.opt.unwrap(n.as_call_or_write_node()))
-            }
-            n if n.kind() == prism.Kind.CallAndWriteNode => {
-                finder.on_call_and_write_node(finder_cx, rs.opt.unwrap(n.as_call_and_write_node()))
-            }
-            n if n.kind() == prism.Kind.IndexOperatorWriteNode => {
-                finder.on_index_operator_write_node(finder_cx, rs.opt.unwrap(n.as_index_operator_write_node()))
-            }
-            n if n.kind() == prism.Kind.IndexOrWriteNode => {
-                finder.on_index_or_write_node(finder_cx, rs.opt.unwrap(n.as_index_or_write_node()))
-            }
-            n if n.kind() == prism.Kind.IndexAndWriteNode => {
-                finder.on_index_and_write_node(finder_cx, rs.opt.unwrap(n.as_index_and_write_node()))
-            }
-            n if n.kind() == prism.Kind.IndexTargetNode => {
-                finder.on_index_target_node(finder_cx, rs.opt.unwrap(n.as_index_target_node()))
-            }
-            n if n.kind() == prism.Kind.ItLocalVariableReadNode => finder.on_it_local_variable_read_node(finder_cx, rs.opt.unwrap(n.as_it_local_variable_read_node()))
-            n if n.kind() == prism.Kind.LocalVariableReadNode => {
-                finder.on_local_variable_read_node(finder_cx, rs.opt.unwrap(n.as_local_variable_read_node()))
-            }
-            n => finder.on_call_target_node(finder_cx, rs.opt.unwrap(n.as_call_target_node()))
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode, .ItLocalVariableReadNode, .LocalVariableReadNode, .CallTargetNode]) {
+        let .Some(send) = cop.preferred_send(nodes.node(id)) else { continue }
+        let .Some((begin, end)) = send.selector else {
+            raised.push(send.start)
+            continue
         }
+        if offenses.any({ o => o.begin == begin && o.end == end }) { continue }
+        let message = "Prefer `${send.prefer}` over `${std.text.from_utf8_lossy(send.name)}`."
+        let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(send.prefer))
+        let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit])
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
     }
-    if !finder.errors.is_empty() {
+    if !raised.is_empty() {
         let index = file.source.line_index()
-        for at in finder.errors {
+        for at in raised {
             let (line, column) = index.line_col(at)
-            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "RuntimeError", message: "Expected a Source::Range, got nil (call `add_global_offense`)" })
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "RuntimeError", message: "Expected a Source::Range, got nil (call `add_global_offense`)" })
         }
     }
-    finder.offenses
+    move offenses
 }
 
-/// What [Finder] reads but never changes.
-@derive(Copy)
-pub struct FinderCx {
-    cfg: view Configured
+/// The `send` `on_send` sees in `node`, if its method has a preference.
+priv fn Configured.preferred_send(cop: Configured, node: prism.Node) -> Option<Preferred> {
+    let start = node.location().start()
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let send = cop.send(call.name().as_slice(), start, range_of(call.message_loc()))?
+            // `match_with_lvasgn` (Parser's `match_op` with a static regexp
+            // receiver, Prism `MatchWriteNode` or not) is not a send.
+            let match_op = send.name == b"=~" && call.call_operator_loc().is_none()
+                && call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.legacy_static_regexp)
+            // Under `parser_whitequark`, `- 1` is a numeric literal.
+            let folded = cop.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+            if match_op || folded { .None } else { .Some(send) }
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            cop.send(write.read_name().as_slice(), start, range_of(write.message_loc()))
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            cop.send(write.read_name().as_slice(), start, range_of(write.message_loc()))
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            cop.send(write.read_name().as_slice(), start, range_of(write.message_loc()))
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            cop.send(b"[]", start, .Some((write.opening_loc().start(), write.closing_loc().end())))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            cop.send(b"[]", start, .Some((write.opening_loc().start(), write.closing_loc().end())))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            cop.send(b"[]", start, .Some((write.opening_loc().start(), write.closing_loc().end())))
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            cop.send(b"[]=", start, .Some((target.opening_loc().start(), target.closing_loc().end())))
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            cop.send(target.name().as_slice(), start, range_of(.Some(target.message_loc())))
+        }
+        .ItLocalVariableReadNode => {
+            if !cop.it_send { return .None }
+            cop.send(b"it", start, range_of(.Some(node.location())))
+        }
+        .LocalVariableReadNode => {
+            // Prism reads `_1` only as a numbered parameter (a local of that
+            // name is a syntax error at its version).
+            let name = node.as_local_variable_read_node()?.name().as_slice()
+            if !cop.numparam_send || name.len() != 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' { return .None }
+            cop.send(name, start, range_of(.Some(node.location())))
+        }
+        _ => .None
+    }
 }
 
-pub struct Finder {
-    offenses: Vec<rn.offense.Offense>
-    /// Byte starts of the sends whose `on_send` raises upstream.
-    errors: Vec<u64>
+priv fn Configured.send(cop: Configured, name: [u8], start: u64, selector: Option<(u64, u64)>) -> Option<Preferred> {
+    let prefer = preference_of(cop.preferred, name)?
+    .Some(Preferred { name, prefer: prefer.clone(), start, selector })
 }
 
-/// The map as a short list, which a name can be looked up in without
-/// copying it.
-pub fn preference_list(move preferred: Map<Vec<u8>, str>) -> Vec<(Vec<u8>, str)> {
-    let keys = preferred.keys_view()
-    let values = preferred.values_view()
-    let out: Vec<(Vec<u8>, str)> = []
-    for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
-    out
+priv fn range_of(location: Option<prism.Location>) -> Option<(u64, u64)> {
+    let location = location?
+    .Some((location.start(), location.end()))
 }
 
-pub fn preference_of(preferred: [(Vec<u8>, str)], name: [u8]) -> Option<u64> {
-    for i in 0..preferred.len() {
-        if preferred[i].0 == name { return .Some(i) }
+fn preference_of(preferred: [(Vec<u8>, str)], name: [u8]) -> Option<str> {
+    for preference in preferred {
+        if preference.0 == name { return .Some(preference.1.clone()) }
     }
     .None
 }
-
-/// `on_send` for a send named `name` whose node starts at `start`, with
-/// selector `selector`.
-pub fn Finder.on_send(mut self_: Finder, self__cx: FinderCx, name: [u8], start: u64, selector: Option<prism.Location>) {
-    if preference_of(self__cx.cfg.preferred, name) is .None { return }
-    let .Some(sel) = selector else {
-        self_.errors.push(start)
-        return
-    }
-    self_.on_send_range(self__cx, name, (sel.start(), sel.end()))
-}
-
-/// [`on_send`] with the selector as a byte range.
-pub fn Finder.on_send_range(mut self_: Finder, self__cx: FinderCx, name: [u8], a7_: (u64, u64)) {
-    let (b, e) = a7_
-    let .Some(i) = preference_of(self__cx.cfg.preferred, name) else { return }
-    let prefer = self__cx.cfg.preferred[i].1
-    if self_.offenses.any({ o => o.begin == b && o.end == e }) { return }
-    let current = std.text.from_utf8_lossy(name)
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Prefer `${prefer}` over `${current}`.", b, e, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: b, end: e, replacement: std.bytes.of_str(prefer), replacement_json: Option<rn.offense.ReplacementJson>.None })]))
-    o.correction_safe = self__cx.cfg.safe
-    self_.offenses.push(move o)
-}
-
-pub fn Finder.on_call_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallNode) {
-    // `match_with_lvasgn` (Parser's `match_op` with a static regexp
-    // receiver, Prism `MatchWriteNode` or not) is not a send.
-    let match_op = node.name().as_slice() == b"=~" && node.call_operator_loc().is_none() && (match node.receiver() { .Some(r) => rn.shapes.static_regexp(r, self__cx.cfg.legacy_static_regexp), .None => false })
-    // Under `parser_whitequark`, `- 1` is a numeric literal.
-    let folded = self__cx.cfg.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(node).is_some()
-    if !match_op && !folded {
-        self_.on_send(self__cx, node.name().as_slice(), node.location().start(), node.message_loc())
-    }
-}
-
-pub fn Finder.on_call_operator_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallOperatorWriteNode) {
-    self_.on_send(self__cx, node.read_name().as_slice(), node.location().start(), node.message_loc())
-}
-
-pub fn Finder.on_call_or_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallOrWriteNode) {
-    self_.on_send(self__cx, node.read_name().as_slice(), node.location().start(), node.message_loc())
-}
-
-pub fn Finder.on_call_and_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallAndWriteNode) {
-    self_.on_send(self__cx, node.read_name().as_slice(), node.location().start(), node.message_loc())
-}
-
-pub fn Finder.on_index_operator_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexOperatorWriteNode) {
-    let sel = (node.opening_loc().start(), node.closing_loc().end())
-    self_.on_send_range(self__cx, b"[]", sel)
-}
-
-pub fn Finder.on_index_or_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexOrWriteNode) {
-    let sel = (node.opening_loc().start(), node.closing_loc().end())
-    self_.on_send_range(self__cx, b"[]", sel)
-}
-
-pub fn Finder.on_index_and_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexAndWriteNode) {
-    let sel = (node.opening_loc().start(), node.closing_loc().end())
-    self_.on_send_range(self__cx, b"[]", sel)
-}
-
-pub fn Finder.on_index_target_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexTargetNode) {
-    let sel = (node.opening_loc().start(), node.closing_loc().end())
-    self_.on_send_range(self__cx, b"[]=", sel)
-}
-
-pub fn Finder.on_it_local_variable_read_node(mut self_: Finder, self__cx: FinderCx, node: prism.ItLocalVariableReadNode) {
-    if self__cx.cfg.it_send {
-        let loc = node.location()
-        self_.on_send(self__cx, b"it", loc.start(), Option.Some(loc))
-    }
-}
-
-pub fn Finder.on_local_variable_read_node(mut self_: Finder, self__cx: FinderCx, node: prism.LocalVariableReadNode) {
-    // Prism reads `_1` only as a numbered parameter (a local of that
-    // name is a syntax error at its version).
-    let name = node.name()
-    let name = name.as_slice()
-    if self__cx.cfg.numparam_send && name.len() == 2 && name[0] == '_' && match (name[1]) {
-        k10_ if (k10_ >= '1' && k10_ <= '9') => true
-        _ => false
-    } {
-        let loc = node.location()
-        self_.on_send(self__cx, name, loc.start(), Option.Some(loc))
-    }
-}
-
-pub fn Finder.on_call_target_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallTargetNode) {
-    self_.on_send(self__cx, node.name().as_slice(), node.location().start(), Option.Some(node.message_loc()))
-}
-
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
