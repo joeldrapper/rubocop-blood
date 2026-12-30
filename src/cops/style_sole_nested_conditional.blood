@@ -8,10 +8,7 @@ pub const AUTOCORRECTS: bool = true
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     // `cop_config['AllowModifier']` is tested for truthiness.
-    let allow_modifier = match options.get("AllowModifier") {
-        .Some(value) => value.truthy()
-        .None => false
-    }
+    let allow_modifier = options.is_on("AllowModifier")
     .Ok(.StyleSoleNestedConditional(Box.new(Config { allow_modifier, parser_gem: config.parser_engine() == "parser_whitequark" })))
 }
 
@@ -48,7 +45,7 @@ pub fn check(src: [u8], parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, cfg: 
         if !nodes.entered(id) { continue }
         let .Some(outer) = Cond.of(nodes.node(id)) else { continue }
         if outer.has_else || outer.elsif { continue }
-        let .Some(branch) = outer.only_statement() else { continue }
+        let .Some(branch) = rn.shapes.only_statement(outer.statements) else { continue }
         let .Some(inner) = Cond.of(branch) else { continue }
         if inner.has_else || ((outer.modifier() || inner.modifier()) && cfg.allow_modifier) { continue }
         // `use_variable_assignment_in_condition?`, both sides in the source
@@ -153,12 +150,6 @@ priv fn Cond.of(node: prism.Node) -> Option<Cond> {
 /// `modifier_form?`: `(if? || unless?) && loc.end.nil?`.
 priv fn Cond.modifier(cond: Cond) -> bool { !cond.elsif && cond.end_keyword.is_none() }
 
-/// `if_branch`, when it is a single statement (several are a `begin`).
-priv fn Cond.only_statement(cond: Cond) -> Option<prism.Node> {
-    let body = cond.statements?.body()
-    if body.len() != 1 { return .None }
-    body.first()
-}
 
 /// What building a correction reads.
 struct Fixer {
@@ -324,7 +315,7 @@ priv fn Fixer.wrap(fixer: Fixer, range: (u64, u64)) -> Vec<u8> {
 priv fn Fixer.parenthesized_arguments(fixer: Fixer, call: prism.CallNode) -> Vec<u8> {
     let (begin, end) = location_span(call.location())
     let selector_end = if call.message_loc() is .Some(selector) { selector.end() } else { end }
-    let first = first_argument(call) ?? end
+    let first = if rn.cops.util.arguments.first(call) is .Some(argument) { argument.location().start() } else { end }
     let out = fixer.text((begin, selector_end))
     out.push('(')
     out.push_bytes(fixer.text((first, end)))
@@ -374,16 +365,9 @@ priv fn Fixer.whole_lines(fixer: Fixer, range: (u64, u64)) -> (u64, u64) {
 priv fn parenthesizes_arguments(call: prism.CallNode) -> bool {
     if rn.shapes.literal_block(call).is_some() { return false }
     let name = call.name().as_slice()
-    rn.shapes.has_parser_args(call) && !parenthesized(call) && !comparison(name) && !rn.cops.util.nil_methods.operator_method(name)
+    rn.shapes.has_parser_args(call) && !parenthesized(call) && !rn.cops.util.expression.is_comparison(name) && !rn.cops.util.nil_methods.operator_method(name)
 }
 
-/// Where the call's first argument (or block pass) starts.
-priv fn first_argument(call: prism.CallNode) -> Option<u64> {
-    if call.arguments() is .Some(list) && list.arguments().first() is .Some(argument) { return .Some(argument.location().start()) }
-    let block = call.block()?
-    if block.kind() != .BlockArgumentNode { return .None }
-    .Some(block.location().start())
-}
 
 priv fn parenthesized(call: prism.CallNode) -> bool {
     if call.closing_loc() is .Some(closing) { closing.as_slice() == b")" } else { false }
@@ -395,9 +379,6 @@ priv fn prefix_not(call: prism.CallNode) -> bool {
     if call.message_loc() is .Some(selector) { selector.as_slice() == b"not" } else { false }
 }
 
-priv fn comparison(name: [u8]) -> bool {
-    name == b"==" || name == b"===" || name == b"!=" || name == b"<=" || name == b">=" || name == b">" || name == b"<"
-}
 
 /// `assignment?` of an expression node.
 priv fn assignment(kind: prism.Kind) -> bool {

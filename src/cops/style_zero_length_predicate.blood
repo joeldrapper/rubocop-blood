@@ -8,7 +8,7 @@ pub const AUTOCORRECTS: bool = true
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     // `Safe: false` by default.
-    let safe = rn.cops.util.safe_autocorrect.of(options)
+    let safe = options.corrects_safely()
     .Ok(.StyleZeroLengthPredicate(Box.new(Configured { safe, fold_signed: config.parser_engine() == "parser_whitequark" })))
 }
 
@@ -81,37 +81,24 @@ priv fn name_of(call: prism.CallNode) -> str { std.text.from_utf8_lossy(call.nam
 
 /// The value of `(int N)` when `node` is one with N 0 or 1.
 priv fn Configured.small_int(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<u64> {
-    if rn.cops.util.integer.literal(node, cop.fold_signed) is .Some(value) {
-        return if value == 0 { .Some(0) } else if value == 1 { .Some(1) } else { .None }
+    match rn.cops.util.integer.value(node, cop.fold_signed, source)? {
+        0 => .Some(0)
+        1 => .Some(1)
+        _ => .None
     }
-    // `__LINE__` on the first line.
-    if node.kind() == .SourceLineNode && source.line_index().line_of(node.location().start()) == 0 { return .Some(1) }
-    .None
 }
 
-/// A Parser `send`/`csend` node: a call without a literal block (with one, the
-/// node in its place is the `block`).
-priv fn parser_call(node: prism.Node) -> Option<prism.CallNode> {
-    let call = node.as_call_node()?
-    if rn.shapes.literal_block(call).is_some() { return .None }
-    .Some(call)
-}
 
 /// `(call (...) {:length :size})`: a `length`/`size` call with a receiver and
 /// no arguments.
 priv fn length_call(node: prism.Node) -> Option<prism.CallNode> {
-    let call = parser_call(node)?
+    let call = rn.shapes.unwrapped_call(node)?
     let name = call.name().as_slice()
     if name != b"length" && name != b"size" { return .None }
     if call.receiver().is_none() || rn.cops.util.arguments.count(call) != 0 { return .None }
     .Some(call)
 }
 
-/// `(send ...)`: a Parser `send` (not `csend`).
-priv fn parser_send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = parser_call(node)?
-    if call.is_safe_navigation() { .None } else { .Some(call) }
-}
 
 priv fn predicate(parent: prism.CallNode, length: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
     let begin = length.message_loc()?.start()
@@ -143,9 +130,9 @@ priv fn replacement(parent: prism.CallNode, comparison: Comparison, source: rn.s
 priv fn is_non_polymorphic_collection(parent: prism.CallNode) -> bool {
     if parent.is_safe_navigation() { return false }
     let .Some(receiver) = parent.receiver() else { return false }
-    let .Some(length) = parser_send(receiver) else { return false }
+    let .Some(length) = rn.shapes.plain_send(receiver) else { return false }
     let .Some(receiver) = length.receiver() else { return false }
-    let .Some(made) = parser_send(receiver) else { return false }
+    let .Some(made) = rn.shapes.plain_send(receiver) else { return false }
     let .Some(constant) = made.receiver() else { return false }
     let method = made.name().as_slice()
     if method == b"stat" { return rn.shapes.is_global_const(constant, [b"File"]) && rn.cops.util.arguments.count(made) == 1 }

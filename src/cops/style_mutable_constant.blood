@@ -38,14 +38,14 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
         }
     }
     // `cop_config.fetch('Recursive', false)`, used for its truthiness.
-    let recursive = options.get("Recursive") is .Some(v) && v.truthy()
-    let frozen_by_default = config.all_cops("StringLiteralsFrozenByDefault") is .Some(v) && v.truthy()
+    let recursive = options.is_on("Recursive")
+    let frozen_by_default = config.is_on_for_all_cops("StringLiteralsFrozenByDefault")
     .Ok(.StyleMutableConstant(Box.new(Configured {
         strict,
         ruby: config.target_ruby_version(),
         itblock: config.it_block(),
         frozen_by_default,
-        safe: rn.cops.util.safe_autocorrect.of(options),
+        safe: options.corrects_safely(),
         recursive,
         whitequark: config.parser_engine() == "parser_whitequark",
     })))
@@ -180,30 +180,13 @@ priv fn range_enclosed_in_parentheses(node: prism.Node) -> bool {
     only_begin_child(node) is .Some(child) && child.kind() == .RangeNode
 }
 
-/// A Parser `send` (not `csend`, not under a literal block).
-priv fn as_send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = node.as_call_node()?
-    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { .None } else { .Some(call) }
-}
 
-/// Number of Parser arguments (a `&blk` counts).
-priv fn parser_arg_count(call: prism.CallNode) -> u64 {
-    let count: u64 = if call.block() is .Some(b) && b.kind() == .BlockArgumentNode { 1 } else { 0 }
-    if call.arguments() is .Some(arguments) { count += arguments.arguments().len() }
-    count
-}
 
-priv fn first_arg(call: prism.CallNode) -> Option<prism.Node> {
-    match call.arguments() {
-        .Some(a) => a.arguments().first()
-        .None => call.block()
-    }
-}
 
 /// `(send (const {nil? cbase} :ENV) :[] _)`.
 priv fn env_index(node: prism.Node) -> bool {
-    let .Some(call) = as_send(node) else { return false }
-    if call.name().as_slice() != b"[]" || parser_arg_count(call) != 1 { return false }
+    let .Some(call) = rn.shapes.plain_send(node) else { return false }
+    if call.name().as_slice() != b"[]" || rn.cops.util.arguments.count(call) != 1 { return false }
     let .Some(receiver) = call.receiver() else { return false }
     rn.shapes.is_global_const(receiver, [b"ENV"])
 }
@@ -277,7 +260,7 @@ priv fn Checker.mutable_nodes(checker: Checker, mut state: State, move value: Va
 /// `explicitly_frozen_literal?`: a `send` of `freeze` whose receiver
 /// is a mutable literal. Returns the receiver.
 priv fn Checker.explicitly_frozen_literal(checker: Checker, move node: prism.Node) -> Option<prism.Node> {
-    let call = as_send(node)?
+    let call = rn.shapes.plain_send(node)?
     if call.name().as_slice() != b"freeze" { return .None }
     let receiver = call.receiver()?
     if checker.mutable_literal(receiver) { .Some(receiver) } else { .None }
@@ -381,13 +364,10 @@ priv fn Checker.operation_produces_immutable_object(checker: Checker, node: pris
         || (name == b"define" && receiver is .Some(r) && rn.shapes.is_global_const(r, [b"Data"]))
     let sizing = name == b"count" || name == b"length" || name == b"size"
     if rn.shapes.literal_block(call) is .Some(block) {
-        let kind = rn.shapes.block_kind(block)
-        // Without `numblock`s or `itblock`s, those are plain blocks.
-        let plain = kind == .Block || (kind == .Numblock && checker.cop.ruby < 2.7) || (kind == .Itblock && !checker.cop.itblock)
-        return (constructor && plain) || sizing
+        return (constructor && rn.cops.util.blocks.has_plain_parameters(block.parameters(), checker.cop.ruby >= 2.7, checker.cop.itblock)) || sizing
     }
     if constructor || sizing { return true }
-    let count = parser_arg_count(call)
+    let count = rn.cops.util.arguments.count(call)
     if name == b"freeze" { return count == 0 }
     if count != 1 { return false }
     let arithmetic = match name {
@@ -395,12 +375,8 @@ priv fn Checker.operation_produces_immutable_object(checker: Checker, node: pris
         _ => false
     }
     if (arithmetic || name == b"<<") && checker.numeric(receiver) { return true }
-    if arithmetic && checker.numeric(first_arg(call)) { return true }
-    let comparison = match name {
-        op if op == b"==" || op == b"===" || op == b"!=" || op == b"<=" || op == b">=" || op == b"<" || op == b">" => true
-        _ => false
-    }
-    comparison || env_index(node)
+    if arithmetic && checker.numeric(rn.cops.util.arguments.first(call)) { return true }
+    rn.cops.util.expression.is_comparison(name) || env_index(node)
 }
 
 priv fn Checker.parenthesized_immutable_value(checker: Checker, mut state: State, node: prism.Node) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
@@ -527,7 +503,7 @@ priv fn requires_parentheses(node: prism.Node) -> bool {
             let closed = call.closing_loc() is .Some(closing) && closing.as_slice() == b")"
             rn.shapes.has_parser_args(call) && !closed
         }
-        .IfNode => node.as_if_node() is .Some(ternary) && ternary.if_keyword_loc().is_none()
+        .IfNode => rn.cops.util.conditional.is_ternary(node)
         _ => false
     }
 }

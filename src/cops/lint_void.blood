@@ -12,11 +12,8 @@ const UNARY_OPERATORS: [[u8]; 4] = [b"+@", b"-@", b"~", b"!"]
 
 const NONMUTATING_METHODS: [[u8]; 36] = [b"capitalize", b"chomp", b"chop", b"compact", b"delete_prefix", b"delete_suffix", b"downcase", b"encode", b"flatten", b"gsub", b"lstrip", b"merge", b"next", b"reject", b"reverse", b"rotate", b"rstrip", b"scrub", b"select", b"shuffle", b"slice", b"sort", b"sort_by", b"squeeze", b"strip", b"sub", b"succ", b"swapcase", b"tr", b"tr_s", b"transform_values", b"unicode_normalize", b"uniq", b"upcase", b"collect", b"map"]
 
-/// The methods that end in `=` but assign nothing.
-const COMPARISONS: [[u8]; 5] = [b"==", b"===", b"!=", b"<=", b">="]
-
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let nonmutating = options.get("CheckForMethodsWithNoSideEffects") is .Some(value) && value.truthy()
+    let nonmutating = options.is_on("CheckForMethodsWithNoSideEffects")
     .Ok(.LintVoid(Box.new(Configured { nonmutating, it_block: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
@@ -37,7 +34,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
     for id in nodes.ids_of_any([.StatementsNode, .ParenthesesNode, .EmbeddedStatementsNode, .BeginNode, .EnsureNode, .BlockNode]) {
         let node = nodes.node(id)
         if node.as_ensure_node() is .Some(clause) {
-            if lone_statement(clause.statements()) is .Some(statement) { check.expression(statement, true) }
+            if rn.shapes.only_statement(clause.statements()) is .Some(statement) { check.expression(statement, true) }
         } else if node.as_block_node() is .Some(block) {
             check.tap_block(block)
         } else if begin_statements(nodes, node) is .Some(statements) {
@@ -134,10 +131,6 @@ priv fn statement_list(statements: Option<prism.StatementsNode>) -> Vec<prism.No
     if statements is .Some(list) { list.body().iter() } else { [] }
 }
 
-priv fn lone_statement(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
-    let body = statements?.body()
-    if body.len() == 1 { body.first() } else { .None }
-}
 
 /// Whether the innermost block round the node belongs to a call of `each`. In
 /// Parser the call, with its receiver and arguments, is below the block.
@@ -156,8 +149,7 @@ priv fn is_inside_setter(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
     let at = id
     while nodes.parent(at) is .Some(parent) {
         if nodes.node(parent).as_def_node() is .Some(def) {
-            let name = def.name().as_slice()
-            return name.ends_with(b"=") && !std.slice.any(COMPARISONS, { comparison => comparison == name })
+            return rn.cops.util.assignment.is_setter(def.name().as_slice())
         }
         at = parent
     }
@@ -190,7 +182,7 @@ priv fn Check.tap_block(mut check: Check, block: prism.BlockNode) {
     let .Some(parent) = check.nodes.parent_node(block.as_node().index()) else { return }
     if !(parent.as_call_node() is .Some(call) && call.name().as_slice() == b"tap") { return }
     let .Some(body) = block.body() else { return }
-    let .Some(statement) = lone_statement(body.as_statements_node()) else { return }
+    let .Some(statement) = rn.shapes.only_statement(body.as_statements_node()) else { return }
     if statement.kind() == .ParenthesesNode { return }
     check.operator(statement)
     check.expression(statement, true)
@@ -222,7 +214,7 @@ priv fn Check.void_operator(check: Check, statement: prism.Node) -> Option<rn.of
     if !is_unary && !std.slice.any(BINARY_OPERATORS, { binary => binary == operator }) || rn.shapes.literal_block(call).is_some() { return .None }
     let selector = call.message_loc()?
     let message = "Operator `${std.text.from_utf8_lossy(operator)}` used in void context."
-    let offense = rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).with_severity(.Warning)
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, selector.start(), selector.end())
 
     if rn.cops.util.arguments.count(call) == 0 {
         if !is_unary && call.call_operator_loc().is_some() { return .None }
@@ -253,21 +245,21 @@ priv fn Check.void_operator(check: Check, statement: prism.Node) -> Option<rn.of
 /// those of a `case`, and corrects nothing there.
 priv fn Check.expression(mut check: Check, node: prism.Node, corrects: bool) {
     match node.kind() {
-        .IfNode => { if node.as_if_node() is .Some(conditional) && lone_statement(conditional.statements()) is .Some(branch) { check.value(branch, false) } }
-        .UnlessNode => { if node.as_unless_node() is .Some(conditional) && lone_statement(conditional.statements()) is .Some(branch) { check.value(branch, false) } }
+        .IfNode => { if node.as_if_node() is .Some(conditional) && rn.shapes.only_statement(conditional.statements()) is .Some(branch) { check.value(branch, false) } }
+        .UnlessNode => { if node.as_unless_node() is .Some(conditional) && rn.shapes.only_statement(conditional.statements()) is .Some(branch) { check.value(branch, false) } }
         .CaseNode => {
             let .Some(case) = node.as_case_node() else { return }
             for i in 0..case.conditions().len() {
-                if case.conditions().at(i).as_when_node() is .Some(branch) && lone_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
+                if case.conditions().at(i).as_when_node() is .Some(branch) && rn.shapes.only_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
             }
-            if case.else_clause() is .Some(branch) && lone_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
+            if case.else_clause() is .Some(branch) && rn.shapes.only_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
         }
         .CaseMatchNode => {
             let .Some(case) = node.as_case_match_node() else { return }
             for i in 0..case.conditions().len() {
-                if case.conditions().at(i).as_in_node() is .Some(branch) && lone_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
+                if case.conditions().at(i).as_in_node() is .Some(branch) && rn.shapes.only_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
             }
-            if case.else_clause() is .Some(branch) && lone_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
+            if case.else_clause() is .Some(branch) && rn.shapes.only_statement(branch.statements()) is .Some(body) { check.expression(body, false) }
         }
         _ => check.value(node, corrects)
     }
@@ -294,7 +286,7 @@ priv fn Check.value(mut check: Check, statement: prism.Node, corrects: bool) {
     }
     let quote = check.source.quote(begin, end)
     let message = "${prefix}`${quote.text}` used in void context."
-    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).with_severity(.Warning)
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, begin, end)
     if node.kind() != .SelfNode { offense.message_state = quote.state(rn.rstring.State.FORMATTED_BINARY) }
     if corrects && removable && !is_inside_setter(check.nodes, statement.index()) {
         let from = rn.cops.util.range_help.space_left(check.source.raw, begin)
@@ -312,7 +304,7 @@ priv fn Check.nonmutating_call(check: Check, node: prism.Node, begin: u64) -> Op
     let name = std.text.from_utf8_lossy(method)
     let suggestion = if name == "map" || name == "collect" { "each" } else { "${name}!" }
     let message = "Method `#${name}` used in void context. Did you mean `#${suggestion}`?"
-    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, node.location().end()).with_severity(.Warning)
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, begin, node.location().end())
     let .Some(selector) = call.message_loc() else { return .Some(move offense) }
     .Some((move offense).corrected_by([rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(suggestion))]))
 }
@@ -372,15 +364,7 @@ priv fn Configured.is_lambda_or_proc(cop: Configured, node: prism.Node) -> bool 
     if method != b"lambda" && method != b"proc" && method != b"new" || call.is_safe_navigation() || rn.shapes.has_parser_args(call) { return false }
     let block = rn.shapes.literal_block(call)
     // Only `lambda` may have a `numblock` or `itblock`.
-    let is_plain = if block is .Some(literal) {
-        match rn.shapes.block_kind(literal) {
-            .Block => true
-            .Numblock => false
-            .Itblock => !cop.it_block
-        }
-    } else {
-        false
-    }
+    let is_plain = block is .Some(literal) && rn.cops.util.blocks.has_plain_parameters(literal.parameters(), true, cop.it_block)
     if call.receiver() is .Some(receiver) { return method == b"new" && (is_plain || block.is_none()) && rn.shapes.is_global_const(receiver, [b"Proc"]) }
     method == b"lambda" && block.is_some() || method == b"proc" && is_plain
 }

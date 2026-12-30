@@ -19,22 +19,12 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
             other => return .Err("unsupported EnforcedStyle ${other}")
         }
     }
-    let max_line_length: Option<i64> = .None
-    if config.cop_enabled_in_config("Layout/LineLength") {
-        let line_length = config.for_cop_owned("Layout/LineLength")
-        max_line_length = match line_length.get("Max") {
-            .None => .Some(120)
-            .Some(max) if max == rn.config.value.Value.Nil => .Some(120)
-            .Some(_) => line_length.int("Max")
-        }
-        if max_line_length.is_none() { return .Err("unsupported Layout/LineLength Max") }
-    }
     let end_alignment = config.for_cop_owned("Layout/EndAlignment")
     .Ok(.StyleConditionalAssignment(Box.new(Configured {
         inside,
-        single_line_conditions_only: options.get("SingleLineConditionsOnly") is .Some(value) && value.truthy(),
-        include_ternary: options.get("IncludeTernaryExpressions") is .Some(value) && value.truthy(),
-        max_line_length,
+        single_line_conditions_only: options.is_on("SingleLineConditionsOnly"),
+        include_ternary: options.is_on("IncludeTernaryExpressions"),
+        max_line_length: rn.cops.util.options.max_line_length(config)?,
         end_align_keyword: end_alignment.str("EnforcedStyleAlignWith") is .Some(style) && style == "keyword",
         void_values_ok: config.target_ruby_version() < 3.3,
     })))
@@ -61,7 +51,7 @@ priv fn check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.node
     let offenses: Vec<rn.offense.Offense> = []
     for id in nodes.ids_of_any([.IfNode, .UnlessNode, .CaseNode, .CaseMatchNode]) {
         let condition = nodes.node(id)
-        if !cop.include_ternary && is_ternary(condition) { continue }
+        if !cop.include_ternary && rn.cops.util.conditional.is_ternary(condition) { continue }
         if cop.inside {
             if cop.check_assigned(condition, nodes, source) is .Some(offense) { offenses.push(move offense) }
         } else if nodes.entered(id) && cop.check_branches(condition, source) is .Some(offense) { offenses.push(move offense) }
@@ -94,9 +84,6 @@ priv fn Configured.parses(cop: Configured, corrector: rn.corrector.Corrector, so
 }
 
 // The conditionals.
-
-/// A ternary, whose `IfNode` has no `if`.
-priv fn is_ternary(node: prism.Node) -> bool { node.as_if_node() is .Some(node) && node.if_keyword_loc().is_none() }
 
 /// A body as a Parser node: nothing, the statement, or a `begin`.
 priv fn body(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
@@ -220,7 +207,7 @@ priv fn assigned(node: prism.Node) -> Option<prism.Node> {
 priv fn lhs(node: prism.Node, source: rn.source.SourceFile) -> Vec<u8> {
     let out: Vec<u8> = []
     let begin = node.location().start()
-    if is_send(node) && node.as_call_node() is .Some(call) {
+    if rn.shapes.plain_send(node) is .Some(call) {
         push_send_lhs(mut out, call, source)
     } else if node.as_constant_path_write_node() is .Some(write) {
         if write.target().parent() is .Some(parent) { push_const_name(mut out, parent, source) }
@@ -240,8 +227,6 @@ priv fn lhs(node: prism.Node, source: rn.source.SourceFile) -> Vec<u8> {
     }
     move out
 }
-
-priv fn is_send(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() }
 
 priv fn push_send_lhs(mut out: Vec<u8>, call: prism.CallNode, source: rn.source.SourceFile) {
     if call.receiver() is .Some(receiver) { source.buffer_bytes(receiver.location().start(), receiver.location().end(), mut out) }
@@ -306,7 +291,7 @@ priv fn Configured.check_branches(cop: Configured, condition: prism.Node, source
     if cop.max_line_length is .Some(max) && (rn.cops.util.char_count(text, false) + longest_line(condition, text, source)).to_i64() > max { return .None }
     let corrector = rn.corrector.Corrector.new(source.raw.len())
     let indent = if cop.end_align_keyword { rn.cops.util.char_count(text, false) } else { 0u64 }
-    let corrected = if is_ternary(condition) { correct_ternary(mut corrector, condition, source) } else { correct_branches(mut corrector, condition, tails, assignment, indent, source) }
+    let corrected = if rn.cops.util.conditional.is_ternary(condition) { correct_ternary(mut corrector, condition, source) } else { correct_branches(mut corrector, condition, tails, assignment, indent, source) }
     if corrected.is_err() { return .None }
     cop.offense(condition, MSG, move corrector, source)
 }
@@ -369,7 +354,7 @@ priv fn correct_ternary(mut corrector: rn.corrector.Corrector, node: prism.Node,
     let (.Some(ternary), .Some(first), .Some(second)) = (node.as_if_node(), then_branch(node), else_branch(node)) else { return .Err(.Clobbering) }
     let (.Some(first_value), .Some(second_value)) = (last_child(first), last_child(second)) else { return .Err(.Clobbering) }
     // `element_assignment?`
-    let is_wrapped = is_send(first) && first.as_call_node() is .Some(call) && call.name().as_slice() != b"[]="
+    let is_wrapped = rn.shapes.plain_send(first) is .Some(call) && call.name().as_slice() != b"[]="
     let text = lhs(first, source)
     if is_wrapped { text.push('(') }
     push_source(mut text, ternary.predicate(), source)
@@ -472,7 +457,7 @@ priv fn move_inside(mut corrector: rn.corrector.Corrector, assignment: prism.Nod
     let .Some(value) = assigned(assignment) else { return .Err(.Clobbering) }
     let is_parenthesized = value.index() != condition.index()
     // Upstream takes a conditional whose predicate is a ternary for a ternary.
-    if is_ternary(condition) || !is_parenthesized && predicate(condition) is .Some(predicate) && is_ternary(predicate) { return move_into_ternary(mut corrector, assignment, value, condition, source) }
+    if rn.cops.util.conditional.is_ternary(condition) || !is_parenthesized && predicate(condition) is .Some(predicate) && rn.cops.util.conditional.is_ternary(predicate) { return move_into_ternary(mut corrector, assignment, value, condition, source) }
     if is_parenthesized { return .Ok(()) }
     move_into_branches(mut corrector, assignment, condition, source)
 }

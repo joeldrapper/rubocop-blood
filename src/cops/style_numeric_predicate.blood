@@ -25,14 +25,11 @@ pub struct Configured {
 }
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    // `ConfigurableEnforcedStyle#style` raises for anything else.
-    let (style, name) = match options.str("EnforcedStyle") {
-        .Some("predicate") => (Style.Predicate, "predicate")
-        .Some("comparison") => (Style.Comparison, "comparison")
-        other => return .Err("EnforcedStyle ${other ?? "nil"}")
+    let style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "predicate" => Style.Predicate
+        "comparison" => Style.Comparison
+        other => return .Err("unsupported EnforcedStyle ${other}")
     }
-    let supported = options.strings("SupportedStyles")
-    if !(supported.any { s => s == name }) { return .Err("EnforcedStyle not in SupportedStyles") }
     let allowed = rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?
     let ruby = config.target_ruby_version()
     let bitwise_predicate = config.for_cop_owned("Style/BitwisePredicate")
@@ -165,53 +162,22 @@ priv fn Configured.in_allowed_method(cop: Configured, nodes: rn.cops.nodes.NodeI
     false
 }
 
-/// `(int 0)`; `wq` (parser_whitequark) folds a spaced sign into it.
-priv fn int_zero(node: prism.Node, wq: bool) -> bool {
-    if node.as_integer_node() is .Some(integer) {
-        let value = integer.value()
-        let (_, digits) = value.to_u32_digits()
-        return std.slice.all(digits, { d => d == 0 })
-    }
-    if !wq { return false }
-    let .Some(call) = node.as_call_node() else { return false }
-    let .Some(literal) = rn.cops.util.parser_eq.signed_numeric(call) else { return false }
-    literal.as_integer_node().is_some() && int_zero(literal, wq)
-}
 
 /// A Parser `send` (not `csend`, `block`, or a signed literal). Under
 /// parser_whitequark (`wq`) a sign folded below postfix calls stands for
 /// its operand.
 priv fn parser_send(node: prism.Node, wq: bool) -> Option<prism.CallNode> {
-    let call = node.as_call_node()?
-    if wq && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) { call = operand.as_call_node()? }
-    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { .None } else { .Some(call) }
+    if wq && rn.cops.util.parser_eq.signed_numeric_operand(node.as_call_node()?) is .Some((operand, _)) { return rn.shapes.plain_send(operand) }
+    rn.shapes.plain_send(node)
 }
 
-priv fn block_pass(call: prism.CallNode) -> Option<prism.Node> {
-    let block = call.block()?
-    if block.kind() == .BlockArgumentNode { .Some(block) } else { .None }
-}
 
-/// The number of Parser arguments: Prism's, then the block-pass.
-priv fn argument_count(call: prism.CallNode) -> u64 {
-    let count: u64 = if block_pass(call).is_some() { 1 } else { 0 }
-    if call.arguments() is .Some(arguments) { count += arguments.arguments().len() }
-    count
-}
 
-/// The call's one Parser argument, if it has exactly one.
-priv fn only_argument(call: prism.CallNode) -> Option<prism.Node> {
-    if argument_count(call) != 1 { return .None }
-    match call.arguments() {
-        .Some(arguments) if arguments.arguments().len() == 1 => .Some(arguments.arguments().at(0))
-        _ => block_pass(call)
-    }
-}
 
 /// `(send _ :& _)`.
 priv fn bitwise_and(node: prism.Node, wq: bool) -> bool {
     let .Some(call) = parser_send(node, wq) else { return false }
-    call.name().as_slice() == b"&" && argument_count(call) == 1
+    call.name().as_slice() == b"&" && rn.cops.util.arguments.count(call) == 1
 }
 
 /// `{(begin (send _ :& _)) (send _ :& _)}`.
@@ -230,8 +196,8 @@ priv fn bitwise_predicate_candidate(call: prism.CallNode, wq: bool) -> bool {
     let .Some(receiver) = call.receiver() else { return false }
     if !bitwise_receiver(receiver, wq) { return false }
     match call.name().as_slice() {
-        name if name == b"positive?" || name == b"zero?" => argument_count(call) == 0
-        name if name == b">" || name == b"==" => only_argument(call) is .Some(argument) && int_zero(argument, wq)
+        name if name == b"positive?" || name == b"zero?" => rn.cops.util.arguments.count(call) == 0
+        name if name == b">" || name == b"==" => rn.cops.util.arguments.only(call) is .Some(argument) && rn.cops.util.integer.literal(argument, wq) == Option.Some(0)
         _ => false
     }
 }
@@ -256,11 +222,11 @@ priv fn Configured.matched(cop: Configured, call: prism.CallNode) -> Option<(pri
                 op if op == b"<" => ("<", ">")
                 _ => return .None
             }
-            let argument = only_argument(call)?
+            let argument = rn.cops.util.arguments.only(call)?
             let wq = cop.whitequark
-            let (numeric, op) = if receiver.kind() != .GlobalVariableReadNode && int_zero(argument, wq) {
+            let (numeric, op) = if receiver.kind() != .GlobalVariableReadNode && rn.cops.util.integer.literal(argument, wq) == Option.Some(0) {
                 (receiver, operator)
-            } else if int_zero(receiver, wq) && argument.kind() != .GlobalVariableReadNode {
+            } else if rn.cops.util.integer.literal(receiver, wq) == Option.Some(0) && argument.kind() != .GlobalVariableReadNode {
                 (argument, inverted)
             } else {
                 return .None
@@ -276,7 +242,7 @@ priv fn Configured.matched(cop: Configured, call: prism.CallNode) -> Option<(pri
                 op if op == b"negative?" => "<"
                 _ => return .None
             }
-            if argument_count(call) != 0 { return .None }
+            if rn.cops.util.arguments.count(call) != 0 { return .None }
             // `replacement_supported?`.
             if comparison != "==" && !cop.ruby23 { return .None }
             .Some((receiver, comparison))

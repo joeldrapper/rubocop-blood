@@ -7,7 +7,7 @@ pub fn configured(cop_name: str, side: Side, options: rn.config.config.CopConfig
     Configured {
         cop_name: cop_name.clone(),
         side,
-        correction_safe: is_set(options, "Safe") && is_set(options, "SafeAutoCorrect"),
+        correction_safe: options.corrects_safely(),
         to_h_takes_block: ruby >= 2.6,
         numblocks: ruby >= 2.7,
         itblocks: config.it_block(),
@@ -15,12 +15,6 @@ pub fn configured(cop_name: str, side: Side, options: rn.config.config.CopConfig
     }
 }
 
-priv fn is_set(options: rn.config.config.CopConfig, key: str) -> bool {
-    match options.get(key) {
-        .Some(value) => value.truthy()
-        .None => true
-    }
-}
 
 /// Which half of each pair the cop transforms.
 @derive(Copy, Eq)
@@ -103,7 +97,7 @@ priv fn Configured.brackets_offense(cop: Configured, node: prism.Node, source: r
         let write = node.as_index_and_write_node()?
         (write.is_safe_navigation(), write.receiver(), write.arguments(), write.block().is_some(), write.closing_loc().end())
     }
-    if safe || !is_hash_const(receiver?) || passes_block { return .None }
+    if safe || !rn.shapes.is_const_named(receiver?, b"Hash") || passes_block { return .None }
     let args = arguments?.arguments()
     if args.len() != 1 { return .None }
     let found = cop.mapped(args.at(0))?
@@ -171,7 +165,7 @@ priv fn Configured.pairs(cop: Configured, node: prism.Node) -> Option<Transforma
     let call = node.as_call_node()?
     let block = cop.block(call)?
     let params = required_only(block)?
-    let body = only_statement(block)?
+    let body = rn.cops.util.blocks.only_statement(block)?
     let array = body.as_array_node()?
     if params.len() != 2 || array.elements().len() != 2 || !cop.is_hash(call.receiver()?) { return .None }
     cop.transformation(move call, move block, move body, (params.at(0), params.at(1)), (array.elements().at(0), array.elements().at(1)))
@@ -187,7 +181,7 @@ priv fn Configured.each_with_object(cop: Configured, nodes: rn.cops.nodes.NodeIn
     let memo = params.at(1).as_required_parameter_node()?.name().as_slice()
     let pair = params.at(0).as_multi_target_node()?
     if pair.lefts().len() != 2 || pair.rest().is_some() || !pair.rights().is_empty() { return .None }
-    let body = only_statement(block)?
+    let body = rn.cops.util.blocks.only_statement(block)?
     let store = body.as_call_node()?
     let args = store.arguments()?.arguments()
     if store.name().as_slice() != b"[]=" || store.block().is_some() || args.len() != 2 || !rn.cops.util.block_parameter.reads(store.receiver()?, memo) { return .None }
@@ -209,27 +203,16 @@ priv fn Configured.transformation(cop: Configured, move call: prism.CallNode, mo
 /// The call's literal block, if Parser makes it a `block`.
 priv fn Configured.block(cop: Configured, call: prism.CallNode) -> Option<prism.BlockNode> {
     let block = rn.shapes.literal_block(call)?
-    let plain = match rn.shapes.block_kind(block) {
-        .Block => true
-        .Numblock => !cop.numblocks
-        .Itblock => !cop.itblocks
-    }
+    let plain = rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblocks, cop.itblocks)
     if plain { .Some(block) } else { .None }
 }
 
-priv fn only_statement(block: prism.BlockNode) -> Option<prism.Node> {
-    let statements = block.body()?.as_statements_node()?.body()
-    if statements.len() == 1 { statements.first() } else { .None }
-}
 
 /// The block's parameters, if it has only required ones.
 priv fn required_only(block: prism.BlockNode) -> Option<prism.NodeList> {
     let outer = block.parameters()?.as_block_parameters_node()?
     let params = outer.parameters()?
-    if !outer.locals().is_empty() || (params.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode) { return .None }
-    let others = params.optionals().len() + params.posts().len() + params.keywords().len()
-    if others > 0 || params.keyword_rest().is_some() || params.block().is_some() { return .None }
-    .Some(params.requireds())
+    if outer.locals().is_empty() && rn.cops.util.block_argument.only_requireds(params) { .Some(params.requireds()) } else { .None }
 }
 
 /// `hash_receiver?`
@@ -262,11 +245,6 @@ priv fn takes_empty_hash(call: prism.CallNode) -> bool {
 /// Whether the call has arguments in Parser, where a `&block` is one.
 priv fn has_args(call: prism.CallNode) -> bool { rn.shapes.has_parser_args(call) }
 
-/// `(const _ :Hash)`
-priv fn is_hash_const(node: prism.Node) -> bool {
-    if node.as_constant_read_node() is .Some(constant) { return constant.name().as_slice() == b"Hash" }
-    node.as_constant_path_node() is .Some(path) && path.name() is .Some(name) && name.as_slice() == b"Hash"
-}
 
 /// `handle_possible_offense`. The correction removes `prefix` and `suffix`.
 priv fn Configured.offense(cop: Configured, found: Transformation, old: str, begin: u64, end: u64, prefix: Option<(u64, u64)>, suffix: Option<(u64, u64)>, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {

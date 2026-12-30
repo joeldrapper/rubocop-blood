@@ -54,7 +54,7 @@ priv fn Configured.offense(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node
 
     let branches = conditional.branches()
     let requires_newline = branches.any({ branch => branch.is_begin() || branch.returns_value() })
-    let assigns_or_iterates = branches.any({ branch => branch is .One(node) && (node.kind() == .MultiWriteNode || is_any_block(node)) })
+    let assigns_or_iterates = branches.any({ branch => branch is .One(node) && (node.kind() == .MultiWriteNode || rn.cops.util.blocks.is_any_block(node)) })
     let advice = if requires_newline { "a newline" } else if assigns_or_iterates || (conditional.else_branch is .Some(branch) && (branch.is_begin() || branch.nested().is_some())) { "`if/else`" } else { "a ternary operator" }
     let message = "Do not use `${std.text.from_utf8_lossy(keyword.as_slice())} ${exact(conditional.predicate, source)};` - use ${advice} instead."
     let (begin, end) = (node.location().start(), node.location().end())
@@ -164,13 +164,13 @@ priv fn Configured.place(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u3
     let is_first = id == parent.index() + 1
     match parent.kind() {
         .AndNode | .OrNode => .Operand
-        .IfNode | .UnlessNode => if is_guard(nodes, parent) { .Elsewhere } else { .InConditional }
+        .IfNode | .UnlessNode => if rn.cops.util.conditional.is_guard(nodes, parent.index()) { .Elsewhere } else { .InConditional }
         .StatementsNode => {
             if parent.as_statements_node() is .Some(statements) && statements.body().len() > 1 { return .Elsewhere }
             let owner = nodes.parent_node(parent.index())
             if owner is .Some(clause) && clause.kind() == .ElseNode { owner = nodes.parent_node(clause.index()) }
             let .Some(owner) = owner else { return .Elsewhere }
-            if (owner.kind() == .IfNode || owner.kind() == .UnlessNode) && !is_guard(nodes, owner) { .InConditional } else { .Elsewhere }
+            if (owner.kind() == .IfNode || owner.kind() == .UnlessNode) && !rn.cops.util.conditional.is_guard(nodes, owner.index()) { .InConditional } else { .Elsewhere }
         }
         .CallNode => if parent.as_call_node() is .Some(call) && cop.is_operand(call, true) { .Operand } else { .Elsewhere }
         .ArgumentsNode => if nodes.parent_node(parent.index()) is .Some(owner) && owner.as_call_node() is .Some(call) && cop.is_operand(call, false) { .Operand } else { .Elsewhere }
@@ -180,10 +180,6 @@ priv fn Configured.place(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u3
     }
 }
 
-/// Whether the node is the guard of an `in`, which Prism puts around its pattern.
-priv fn is_guard(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
-    nodes.parent_node(node.index()) is .Some(parent) && parent.as_in_node() is .Some(clause) && clause.pattern().index() == node.index()
-}
 
 /// Whether a ternary needs parentheses as the call's receiver, or as its argument.
 priv fn Configured.is_operand(cop: Configured, call: prism.CallNode, as_receiver: bool) -> bool {
@@ -250,16 +246,12 @@ priv fn Configured.branch_operand(cop: Configured, branch: Option<Branch>, sourc
 priv fn Configured.operand(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> str {
     if cop.binds_looser_than_ternary(node) { return "(${exact(node, source)})" }
     let location = node.location()
-    if cop.parser_send(node) is .Some(call) && needs_parentheses(call) && call.message_loc() is .Some(selector) && first_argument(call) is .Some(first) {
+    if cop.parser_send(node) is .Some(call) && needs_parentheses(call) && call.message_loc() is .Some(selector) && rn.cops.util.arguments.first(call) is .Some(first) {
         return "${source.exact_text(location.start(), selector.end())}(${source.exact_text(first.location().start(), location.end())})"
     }
     exact(node, source)
 }
 
-/// `first_argument`, which may be a `&block`.
-priv fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
-    if call.arguments() is .Some(arguments) { arguments.arguments().first() } else { call.block() }
-}
 
 /// The call, if Parser makes it a `send` or `csend`.
 priv fn Configured.parser_send(cop: Configured, node: prism.Node) -> Option<prism.CallNode> {
@@ -311,7 +303,7 @@ priv fn Configured.assigns_command(cop: Configured, node: prism.Node) -> bool {
 
 /// `command_value?`
 priv fn Configured.is_command(cop: Configured, node: prism.Node) -> bool {
-    if is_any_block(node) {
+    if rn.cops.util.blocks.is_any_block(node) {
         // Of the call that has the block.
         if node.as_call_node() is .Some(call) { return !is_binary_operation(call) && needs_parentheses(call) }
         return node.as_super_node() is .Some(call) && call.lparen_loc().is_none() && call.arguments().is_some()
@@ -321,18 +313,11 @@ priv fn Configured.is_command(cop: Configured, node: prism.Node) -> bool {
     is_keyword_command(node) || (cop.parser_send(node) is .Some(call) && !is_binary_operation(call) && needs_parentheses(call))
 }
 
-/// `any_block_type?`
-priv fn is_any_block(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(call) { return rn.shapes.literal_block(call).is_some() }
-    if node.as_super_node() is .Some(call) { return call.block() is .Some(block) && block.kind() == .BlockNode }
-    if node.as_forwarding_super_node() is .Some(call) { return call.block().is_some() }
-    node.kind() == .LambdaNode
-}
 
 /// `keyword_command?`: `yield`, `super` or `defined?` with arguments but no parentheses.
 priv fn is_keyword_command(node: prism.Node) -> bool {
     if node.as_yield_node() is .Some(call) { return call.arguments().is_some() && call.lparen_loc().is_none() }
-    if node.as_super_node() is .Some(call) { return !is_any_block(node) && (call.arguments().is_some() || call.block().is_some()) && call.lparen_loc().is_none() }
+    if node.as_super_node() is .Some(call) { return !rn.cops.util.blocks.is_any_block(node) && (call.arguments().is_some() || call.block().is_some()) && call.lparen_loc().is_none() }
     node.as_defined_node() is .Some(call) && call.lparen_loc().is_none()
 }
 

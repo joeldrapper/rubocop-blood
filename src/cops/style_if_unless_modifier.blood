@@ -12,17 +12,12 @@ pub const AUTOCORRECTS: bool = true
 
 /// The configuration the cop reads, mostly `Layout/LineLength`'s.
 pub struct Configured {
-    /// `max_line_length`: `None` when `Layout/LineLength` is disabled.
-    max: Option<i64>
-    /// `Layout/IndentationStyle` `IndentationWidth` (or the fallbacks).
-    tab_width: i64
+    settings: rn.cops.mixins.statement_modifier.Settings
     /// Plain-ASCII patterns only ([`plain_ascii_pattern`]).
     allowed_patterns: Vec<rx.Regex>
     allow_cop_directives: bool
     /// For `AllowURI`.
     uri: Option<rn.cops.layout_line_length.uri.UriMatcher>
-    /// `space_inside_parens?`.
-    space_inside_parens: bool
     /// The Parser gem (`parser_whitequark`), for Parser node equality.
     whitequark: bool
     /// The Parser gem below Ruby 3.3 also takes a regexp interpolating only
@@ -36,65 +31,24 @@ pub struct Configured {
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
     let line_length = config.for_cop_owned(LINE_LENGTH)
-    let max = max_line_length(line_length)?
-    let tab_width = indentation_width(options, config)?
+    let settings = rn.cops.mixins.statement_modifier.settings(options, config)?
     let allowed_patterns = allowed_patterns(line_length)?
     let allow_cop_directives = match line_length.get("IgnoreCopDirectives") {
         .Some(rn.config.value.Value.Bool(b)) => b
-        _ => is_set(line_length, "AllowCopDirectives")
-    }
-    let parens = config.for_cop_owned("Layout/SpaceInsideParens")
-    let space_inside_parens = match parens.str("EnforcedStyle") {
-        .Some("space" | "compact") => parens.enabled().truthy()
-        _ => false
+        _ => line_length.is_on("AllowCopDirectives")
     }
     let whitequark = config.parser_engine() == "parser_whitequark"
     let ruby = config.target_ruby_version()
     .Ok(.StyleIfUnlessModifier(Box.new(Configured {
-        max,
-        tab_width,
+        settings,
         allowed_patterns: move allowed_patterns,
         allow_cop_directives,
-        uri: if is_set(line_length, "AllowURI") { .Some(rn.cops.layout_line_length.uri.UriMatcher.new(line_length.get("URISchemes"))?) } else { .None },
-        space_inside_parens,
+        uri: if line_length.is_on("AllowURI") { .Some(rn.cops.layout_line_length.uri.UriMatcher.new(line_length.get("URISchemes"))?) } else { .None },
         whitequark,
         legacy_static_regexp: whitequark && ruby < 3.3,
         it_blocks: config.it_block(),
         numblock: ruby >= 2.7,
     })))
-}
-
-priv fn is_set(options: rn.config.config.CopConfig, key: str) -> bool {
-    match options.get(key) {
-        .Some(value) => value.truthy()
-        .None => false
-    }
-}
-
-/// `config.cop_enabled?`: any truthy `Enabled`. A `pending` (or `preview`) cop
-/// the registry leaves disabled still has a `Max`, but the file's comment
-/// config then disables it at every line.
-priv fn max_line_length(line_length: rn.config.config.CopConfig) -> Result<Option<i64>, str> {
-    if !line_length.enabled().truthy() { return .Ok(.None) }
-    match line_length.get("Max") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(.Some(120))
-        .Some(rn.config.value.Value.Int(i)) => .Ok(.Some(i))
-        .Some(v) => .Err("Layout/LineLength Max ${v.inspect()}")
-    }
-}
-
-priv fn integer(value: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
-    match value {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(.None)
-        .Some(rn.config.value.Value.Int(i)) => .Ok(.Some(i))
-        .Some(v) => .Err("indentation width ${v.inspect()}")
-    }
-}
-
-priv fn indentation_width(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
-    if integer(config.for_cop_owned("Layout/IndentationStyle").get("IndentationWidth"))? is .Some(width) { return .Ok(width) }
-    if integer(options.get("IndentationWidth"))? is .Some(width) { return .Ok(width) }
-    .Ok(integer(config.for_cop_owned("Layout/IndentationWidth").get("Width"))? ?? 2)
 }
 
 priv fn allowed_patterns(line_length: rn.config.config.CopConfig) -> Result<Vec<rx.Regex>, str> needs { rx.Cache } {
@@ -192,7 +146,7 @@ fn check_nodes(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.n
         nodes,
         comment_config,
         ignore_disable_comments,
-        comments: comments_by_line(source, parse),
+        comments: rn.cops.mixins.statement_modifier.Comments.new(source, parse),
         ignored: [],
         offenses: [],
     }
@@ -203,22 +157,6 @@ fn check_nodes(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.n
     move offenses
 }
 
-/// `comment_index`: (0-based line, comment), the last comment starting on a
-/// line winning.
-priv fn comments_by_line(source: rn.source.SourceFile, parse: prism.Tree) -> Vec<(u64, rn.directives.comments.Comment)> {
-    let by_line: Vec<(u64, rn.directives.comments.Comment)> = []
-    let index = source.line_index()
-    for comment in rn.directives.comments.comments(parse) {
-        let line = index.line_of(comment.begin)
-        if by_line.len() > 0 && by_line[by_line.len() - 1].0 == line {
-            by_line[by_line.len() - 1].1 = comment
-        } else {
-            by_line.push((line, comment))
-        }
-    }
-    move by_line
-}
-
 struct Checker {
     cop: view Configured
     source: view rn.source.SourceFile
@@ -226,7 +164,7 @@ struct Checker {
     /// `processed_source.comment_config`.
     comment_config: Option<view rn.directives.comment_config.CommentConfig>
     ignore_disable_comments: bool
-    comments: Vec<(u64, rn.directives.comments.Comment)>
+    comments: rn.cops.mixins.statement_modifier.Comments
     ignored: Vec<(u64, u64)>
     offenses: Vec<rn.offense.Offense>
 }
@@ -266,12 +204,6 @@ priv fn Conditional.modifier(c: Conditional) -> bool { c.if_or_unless() && c.end
 
 priv fn Conditional.ternary(c: Conditional) -> bool { !c.unless && c.keyword.is_none() }
 
-/// The branch, when it is a single statement.
-priv fn Conditional.single_statement(c: Conditional) -> Option<prism.Node> {
-    let body = c.statements?.body()
-    if body.len() == 1 { .Some(body.at(0)) } else { .None }
-}
-
 priv fn range(node: prism.Node) -> (u64, u64) {
     let loc = node.location()
     (loc.start(), loc.end())
@@ -282,17 +214,9 @@ priv fn any_node(root: prism.Node, wanted: prism.Node -> bool) -> bool {
     if wanted(root) { return true }
     for id in root.index() + 1..root.end() {
         let node = root.t.at(id)
-        if rn.cops.style_while_until_modifier.statement_modifier.is_on_stack(node) && wanted(node) { return true }
+        if rn.cops.mixins.statement_modifier.is_on_stack(node) && wanted(node) { return true }
     }
     false
-}
-
-/// A Prism `IfNode`/`UnlessNode` that is a `case`/`in` guard (`if_guard` /
-/// `unless_guard` in Parser).
-priv fn is_guard(node: prism.Node, parent: Option<prism.Node>) -> bool {
-    let .Some(parent) = parent else { return false }
-    let .Some(branch) = parent.as_in_node() else { return false }
-    range(branch.pattern()) == range(node)
 }
 
 /// The `send` that is the target of an `op_asgn`/`or_asgn`/`and_asgn` on an
@@ -353,7 +277,7 @@ priv fn Checker.path_to(checker: Checker, id: u32) -> Vec<prism.Node> {
     let path: Vec<prism.Node> = Vec.with_capacity(ancestors.len() + 1)
     for i in 0..ancestors.len() {
         let node = checker.nodes.node(ancestors[ancestors.len() - 1 - i])
-        if rn.cops.style_while_until_modifier.statement_modifier.is_on_stack(node) && (node.entered() || !repeats(path, node)) { path.push(node) }
+        if rn.cops.mixins.statement_modifier.is_on_stack(node) && (node.entered() || !repeats(path, node)) { path.push(node) }
     }
     path.push(checker.nodes.node(id))
     move path
@@ -369,14 +293,14 @@ priv fn Checker.on_if(mut checker: Checker, id: u32) needs { rx.Cache, std.sys.E
     let node = checker.nodes.node(id)
     let .Some(c) = conditional(node) else { return }
     // Ternaries and `elsif`s never get a message; guards aren't `if`s.
-    if !c.if_or_unless() || is_guard(node, checker.nodes.parent_node(id)) { return }
+    if !c.if_or_unless() || rn.cops.util.conditional.is_guard(checker.nodes, id) { return }
     let .Some(keyword) = c.keyword else { return }
     // A modifier can only be too long; a block `if` can only be written as
     // one. Rule out most before looking around the node.
     let modifier = c.modifier()
     let worth_a_look = if modifier { checker.too_long(c) } else { checker.could_be_modifier(c) }
     if !worth_a_look { return }
-    if c.single_statement() is .Some(body) && body.as_def_node() is .Some(def) && def.equal_loc().is_some() { return }
+    if rn.shapes.only_statement(c.statements) is .Some(body) && body.as_def_node() is .Some(def) && def.equal_loc().is_some() { return }
     let path = checker.path_to(id)
     let k = path.len() - 1
     if std.slice.any(path[..k], { a => a.kind() == .InterpolatedStringNode }) { return }
@@ -412,12 +336,12 @@ priv fn Checker.on_if(mut checker: Checker, id: u32) needs { rx.Cache, std.sys.E
 /// The line-length and body tests a block `if` must pass before its
 /// surroundings matter.
 priv fn Checker.could_be_modifier(checker: Checker, c: Conditional) -> bool {
-    let .Some(body) = c.single_statement() else { return false }
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return false }
     if c.has_else || body.kind() == .ParenthesesNode { return false }
     let (begin, end) = range(c.node)
-    if checker.nonempty_lines_over_3(begin, end) || checker.comment_at(checker.line(end)).is_some() { return false }
+    if rn.cops.mixins.statement_modifier.nonempty_lines_over_3(checker.source.raw, (begin, end)) || checker.comments.at(checker.line(end)).is_some() { return false }
     let (from, to) = range(body)
-    !checker.comment_in_lines(checker.line(from), checker.line(to))
+    !checker.comments.in_lines(checker.line(from), checker.line(to))
 }
 
 /// `too_long_due_to_modifier?`, but for what follows on the line.
@@ -451,22 +375,6 @@ priv fn Checker.buffer(checker: Checker, begin: u64, end: u64) -> Vec<u8> {
     move out
 }
 
-/// The source of `begin..end`, for measuring a line or for a correction.
-priv fn Checker.copied(checker: Checker, begin: u64, end: u64, measured: bool) -> Vec<u8> {
-    if measured { std.bytes.of_str(checker.measured_text(begin, end)) } else { checker.buffer(begin, end) }
-}
-
-priv fn Checker.comment_at(checker: Checker, line0: u64) -> Option<rn.directives.comments.Comment> {
-    let i = std.slice.partition_point(checker.comments, { c => c.0 < line0 })
-    if i < checker.comments.len() && checker.comments[i].0 == line0 { .Some(checker.comments[i].1) } else { .None }
-}
-
-/// `contains_comment?` for lines `first..=last`.
-priv fn Checker.comment_in_lines(checker: Checker, first: u64, last: u64) -> bool {
-    let i = std.slice.partition_point(checker.comments, { c => c.0 < first })
-    i < checker.comments.len() && checker.comments[i].0 <= last
-}
-
 /// Where the character `n` of `text` starts, or its length.
 priv fn char_offset(text: str, n: u64) -> u64 {
     let bytes = std.bytes.of_str(text)
@@ -477,25 +385,6 @@ priv fn char_offset(text: str, n: u64) -> u64 {
         count += 1
     }
     bytes.len()
-}
-
-/// `line_length`: characters, leading tabs widened.
-priv fn Checker.line_length(checker: Checker, line: str) -> i64 {
-    line.char_count().to_i64() + checker.indentation_difference(line)
-}
-
-priv fn Checker.indentation_difference(checker: Checker, line: str) -> i64 {
-    let bytes = std.bytes.of_str(line)
-    if bytes.len() == 0 || bytes[0] != '\t' { return 0 }
-    // `line.match?(/^[^\t]/)`: some line of the text starts with anything but
-    // a tab.
-    for i in 0..bytes.len() - 1 {
-        if bytes[i] == '\n' && bytes[i + 1] != '\t' { return 0 }
-    }
-    let tabs: u64 = 0
-    while tabs < bytes.len() && bytes[tabs] == '\t' { tabs += 1 }
-    if tabs == bytes.len() { return 0 }
-    tabs.to_i64() * (checker.cop.tab_width - 1)
 }
 
 /// Whether a call is Parser's `match_with_lvasgn` rather than a `send`: infix
@@ -557,7 +446,7 @@ priv fn parent_of(path: [prism.Node], r: Ref) -> Option<Ref> {
             // The owner call (or `super`) is the Parser block.
             .BlockNode => return if j == 0 { .None } else { .Some(Ref { i: j - 1, sub: .Block }) }
             _ => {
-                if rn.shapes.has_literal_block(p) { return .Some(Ref { i: j, sub: .Send }) }
+                if rn.cops.util.blocks.block_of(p).is_some() { return .Some(Ref { i: j, sub: .Send }) }
                 if op_asgn_target(p) is .Some(target) {
                     let value = target.value is .Some(v) && range(v) == below
                     return .Some(Ref { i: j, sub: if value { Sub.Plain } else { Sub.Target } })
@@ -588,9 +477,8 @@ priv fn Checker.type_of(checker: Checker, path: [prism.Node], r: Ref) -> Type {
         .StatementsNode | .ParenthesesNode | .EmbeddedStatementsNode => .Begin
         .BeginNode => if pure_kwbegin(n) { Type.KwBegin } else { Type.Other }
         .IfNode | .UnlessNode => {
-            if r.i > 0 && is_guard(n, .Some(path[r.i - 1])) { return .Other }
-            let ternary = n.as_if_node() is .Some(i) && i.if_keyword_loc().is_none()
-            Type.If { ternary }
+            if r.i > 0 && rn.cops.util.conditional.is_guard(checker.nodes, n.index()) { return .Other }
+            Type.If { ternary: rn.cops.util.conditional.is_ternary(n) }
         }
         .DefNode => Type.Def { endless: n.as_def_node() is .Some(def) && def.equal_loc().is_some() }
         // `/re/ =~ x` is a `match_with_lvasgn`, not a `send`.
@@ -826,39 +714,6 @@ priv fn index_among(siblings: [prism.Node], target: (u64, u64)) -> Option<u64> {
     .None
 }
 
-/// Whether `node`, below `root`, is part of a pattern (where Prism's local
-/// variable targets are Parser `match_var`s).
-priv fn Checker.in_pattern(checker: Checker, node: prism.Node, root: prism.Node) -> bool {
-    let child = node
-    while child.index() != root.index() {
-        let .Some(parent) = checker.nodes.parent_node(child.index()) else { return false }
-        let pattern: Option<prism.Node> = if parent.as_in_node() is .Some(n) {
-            .Some(n.pattern())
-        } else if parent.as_match_predicate_node() is .Some(n) {
-            .Some(n.pattern())
-        } else if parent.as_match_required_node() is .Some(n) {
-            .Some(n.pattern())
-        } else {
-            .None
-        }
-        if pattern is .Some(pattern) && range(child) == range(pattern) { return true }
-        child = parent
-    }
-    false
-}
-
-/// `lvasgn_type?` for a Prism node below `root`.
-priv fn Checker.is_lvasgn(checker: Checker, node: prism.Node, root: prism.Node) -> bool {
-    match node.kind() {
-        .LocalVariableWriteNode | .LocalVariableOperatorWriteNode | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode => !checker.in_pattern(node, root)
-        .LocalVariableTargetNode => {
-            let captured = node.index() != root.index() && checker.nodes.parent_node(node.index()) is .Some(p) && p.kind() == .MatchWriteNode
-            !captured && !checker.in_pattern(node, root)
-        }
-        _ => false
-    }
-}
-
 /// `pattern_matching_nodes(condition).any?`.
 priv fn pattern_matching(condition: prism.Node) -> bool {
     any_node(condition, { n => n.kind() == .MatchPredicateNode || n.kind() == .MatchRequiredNode })
@@ -868,7 +723,7 @@ priv fn pattern_matching(condition: prism.Node) -> bool {
 /// guards.
 priv fn Checker.is_parser_if(checker: Checker, node: prism.Node, root: prism.Node) -> bool {
     if node.kind() != .IfNode && node.kind() != .UnlessNode { return false }
-    node.index() == root.index() || !is_guard(node, checker.nodes.parent_node(node.index()))
+    node.index() == root.index() || !rn.cops.util.conditional.is_guard(checker.nodes, node.index())
 }
 
 /// `nested_conditional?`: an `if` (not an `elsif`) in the body.
@@ -942,40 +797,20 @@ priv fn Checker.left_lvasgn_names(checker: Checker, path: [prism.Node]) -> Vec<V
 }
 
 priv fn Checker.single_line_as_modifier(checker: Checker, path: [prism.Node], c: Conditional) -> bool needs { rx.Cache } {
-    let .Some(body) = c.single_statement() else { return false }
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return false }
     // `named_capture_in_condition?`: a `match_with_lvasgn`, with named
     // captures (`MatchWriteNode`) or without (`match_op`).
     if c.predicate.kind() == .MatchWriteNode || (c.predicate.as_call_node() is .Some(call) && checker.match_op(call)) { return false }
     if checker.first_line_comment(path) is .Some(_) && checker.code_after(c) is .Some(_) { return false }
     if checker.chained(path) || checker.nested_conditional(c) || checker.multiline_inside_collection(path, c) { return false }
-    let root = c.predicate
-    if any_node(root, { n => checker.is_lvasgn(n, root) }) { return false }
+    if rn.cops.mixins.statement_modifier.non_eligible_condition(checker.nodes, c.predicate) { return false }
     checker.modifier_fits_on_single_line(path, c, body)
-}
-
-/// `node.nonempty_line_count > 3`.
-priv fn Checker.nonempty_lines_over_3(checker: Checker, begin: u64, end: u64) -> bool {
-    let count: u64 = 0
-    let nonempty = false
-    for b in checker.source.raw[begin..end] {
-        match b {
-            '\n' => {
-                if nonempty { count += 1 }
-                nonempty = false
-                if count > 3 { return true }
-            }
-            ' ' | '\t' | 0x0b | 0x0c | '\r' => {}
-            _ => { nonempty = true }
-        }
-    }
-    if nonempty { count += 1 }
-    count > 3
 }
 
 /// `first_line_comment`: the comment on the node's first line unless it
 /// disables this cop.
 priv fn Checker.first_line_comment(checker: Checker, path: [prism.Node]) -> Option<rn.directives.comments.Comment> needs { rx.Cache } {
-    let comment = checker.comment_at(checker.line(path[path.len() - 1].location().start()))?
+    let comment = checker.comments.at(checker.line(path[path.len() - 1].location().start()))?
     let disables = rx.ruby("#\\s*rubocop\\s*:\\s*(disable|todo)\\s*([^,],)*\\s*(all|Style/IfUnlessModifier)", 0)
     if disables.is_match(checker.source.text(comment.begin, comment.end)) { .None } else { .Some(comment) }
 }
@@ -1093,7 +928,7 @@ priv fn Checker.another_modifier_if_on_same_line(checker: Checker, path: [prism.
 priv fn Checker.modifier_sibling_on(checker: Checker, root: prism.Node, me: prism.Node, line: u64) -> bool needs { std.sys.Env } {
     for id in root.index()..root.end() {
         let node = root.t.at(id)
-        if id != root.index() && !rn.cops.style_while_until_modifier.statement_modifier.is_on_stack(node) { continue }
+        if id != root.index() && !rn.cops.mixins.statement_modifier.is_on_stack(node) { continue }
         if !checker.is_parser_if(node, root) { continue }
         let .Some(sibling) = conditional(node) else { continue }
         let (begin, end) = range(node)
@@ -1116,97 +951,23 @@ priv fn Checker.parenthesize(checker: Checker, path: [prism.Node]) -> bool {
 }
 
 priv fn Checker.modifier_fits_on_single_line(checker: Checker, path: [prism.Node], c: Conditional, body: prism.Node) -> bool needs { rx.Cache } {
-    let .Some(max) = checker.cop.max else { return true }
+    let .Some(max) = checker.cop.settings.max else { return true }
     let parens = checker.parenthesize(path)
     let .Some(keyword) = c.keyword else { return true }
     let before = checker.measured_line(checker.line(keyword.start()))
     let line = before[..char_offset(before, checker.col(keyword.start()))].clone()
-    let form = checker.modifier_form(path, c, body, parens, true)
+    let form = rn.cops.mixins.statement_modifier.to_modifier_form(keyword, c.predicate, body, parens, checker.first_line_comment(path), { b, e => std.bytes.of_str(checker.measured_text(b, e)) })
     line.push(std.text.from_utf8_lossy(form))
     if checker.code_after(c) is .Some(after) { line.push(after) }
-    let length = checker.line_length(line)
-    if parens && checker.cop.space_inside_parens { length += 2 }
+    let length = rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width)
+    if parens && checker.cop.settings.space_inside_parens { length += 2 }
     length <= max
-}
-
-/// `to_modifier_form`; `measured` as for [`Checker.copied`].
-priv fn Checker.modifier_form(checker: Checker, path: [prism.Node], c: Conditional, body: prism.Node, parens: bool, measured: bool) -> Vec<u8> needs { rx.Cache } {
-    let out: Vec<u8> = []
-    if parens { out.push('(') }
-    out.push_bytes(checker.body_source(body, measured))
-    out.push(' ')
-    if c.keyword is .Some(keyword) { out.push_bytes(keyword.as_slice()) }
-    out.push(' ')
-    let (from, to) = range(c.predicate)
-    out.push_bytes(checker.copied(from, to, measured))
-    if parens { out.push(')') }
-    if checker.first_line_comment(path) is .Some(comment) {
-        out.push(' ')
-        out.push_bytes(checker.copied(comment.begin, comment.end, measured))
-    }
-    move out
-}
-
-/// The body's source, a call whose omitted hash value would swallow the
-/// modifier being parenthesized.
-priv fn Checker.body_source(checker: Checker, body: prism.Node, measured: bool) -> Vec<u8> {
-    let (begin, end) = range(body)
-    if body.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none()
-        && rn.cops.style_while_until_modifier.statement_modifier.unparenthesized_call_with_omitted_value(call) {
-        let implicit_call = call.name().as_slice() == b"call" && call.message_loc().is_none()
-        let selector: Option<prism.Location> = if implicit_call { call.call_operator_loc() } else { call.message_loc() }
-        let head = match selector {
-            .Some(loc) => loc.end()
-            .None => end
-        }
-        let out = checker.copied(begin, head, measured)
-        out.push('(')
-        if call.arguments() is .Some(a) {
-            let list = a.arguments()
-            for i in 0..list.len() {
-                if i > 0 { out.push_bytes(b", ") }
-                let (from, to) = range(list.at(i))
-                out.push_bytes(checker.copied(from, to, measured))
-            }
-        }
-        out.push(')')
-        return move out
-    }
-    if wrapped_value(body) is .Some(value) {
-        let (from, to) = range(value)
-        let out = checker.copied(begin, from, measured)
-        out.push_bytes(checker.body_source(value, measured))
-        out.push_bytes(checker.copied(to, end, measured))
-        return move out
-    }
-    checker.copied(begin, end, measured)
-}
-
-/// `wrapped_value`.
-priv fn wrapped_value(node: prism.Node) -> Option<prism.Node> {
-    match node.kind() {
-        .ReturnNode => only(node.as_return_node()?.arguments()?)
-        .NextNode => only(node.as_next_node()?.arguments()?)
-        .BreakNode => only(node.as_break_node()?.arguments()?)
-        .LocalVariableWriteNode => .Some(node.as_local_variable_write_node()?.value())
-        .InstanceVariableWriteNode => .Some(node.as_instance_variable_write_node()?.value())
-        .ClassVariableWriteNode => .Some(node.as_class_variable_write_node()?.value())
-        .GlobalVariableWriteNode => .Some(node.as_global_variable_write_node()?.value())
-        .ConstantWriteNode => .Some(node.as_constant_write_node()?.value())
-        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.value())
-        _ => .None
-    }
-}
-
-priv fn only(arguments: prism.ArgumentsNode) -> Option<prism.Node> {
-    let list = arguments.arguments()
-    if list.len() == 1 { .Some(list.at(0)) } else { .None }
 }
 
 /// `acceptable_line_length?`.
 priv fn Checker.acceptable_line_length(checker: Checker, line: str, line0: u64) -> bool needs { rx.Cache } {
-    let .Some(max) = checker.cop.max else { return true }
-    if checker.line_length(line) <= max { return true }
+    let .Some(max) = checker.cop.settings.max else { return true }
+    if rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width) <= max { return true }
     // `processed_source.comment_config.cop_enabled_at_line?`, directives
     // honoured even under `--ignore-disable-comments`.
     if checker.comment_config is .Some(cc) && !cc.cop_enabled_at_line(LINE_LENGTH, line0) { return true }
@@ -1220,7 +981,7 @@ priv fn Checker.acceptable_line_length(checker: Checker, line: str, line0: u64) 
 }
 
 priv fn Checker.directive_on_line(checker: Checker, line0: u64) -> bool {
-    let .Some(comment) = checker.comment_at(line0) else { return false }
+    let .Some(comment) = checker.comments.at(line0) else { return false }
     let text = comment.text(checker.source.raw).to_vec()
     rn.directives.directive.DirectiveComment.new(.Some(comment), move text, line0.to_i64() + 1).is_directive()
 }
@@ -1230,11 +991,11 @@ priv fn Checker.directive_on_line(checker: Checker, line0: u64) -> bool {
 priv fn Checker.allowed_by_uri(checker: Checker, line: str, max: i64) -> bool needs { rx.Cache } {
     let .Some(uris) = checker.cop.uri else { return false }
     let .Some((from, to)) = uris.last_match(line) else { return false }
-    let difference = checker.indentation_difference(line)
+    let difference = rn.cops.mixins.line_length_help.indentation_difference(line, checker.cop.settings.tab_width)
     let begin = line[..from].char_count().to_i64() + difference
     let end = line[..rn.cops.layout_line_length.uri.extended_end(line, to)].char_count().to_i64() + difference
     if begin < max && end < max { return false }
-    begin < max && end == checker.line_length(line)
+    begin < max && end == rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width)
 }
 
 priv fn Checker.another_statement_on_same_line(checker: Checker, path: [prism.Node]) -> bool {
@@ -1254,12 +1015,13 @@ priv fn Checker.another_statement_on_same_line(checker: Checker, path: [prism.No
 
 priv fn Checker.autocorrect(checker: Checker, path: [prism.Node], c: Conditional) -> Vec<rn.offense.Edit> needs { rx.Cache } {
     let edits: Vec<rn.offense.Edit> = []
-    let .Some(body) = c.single_statement() else { return move edits }
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return move edits }
     let (begin, end) = range(c.node)
     let replacement = if c.modifier() {
         checker.block_form(c, body, mut edits)
     } else {
-        checker.modifier_form(path, c, body, checker.parenthesize(path), false)
+        let .Some(keyword) = c.keyword else { return move edits }
+        rn.cops.mixins.statement_modifier.to_modifier_form(keyword, c.predicate, body, checker.parenthesize(path), checker.first_line_comment(path), { b, e => checker.buffer(b, e) })
     }
     edits.push(rn.offense.Edit.replace(begin, end, move replacement))
     edits.sort_by_key { e => (e.begin, e.end) }
@@ -1275,7 +1037,7 @@ priv fn Checker.block_form(checker: Checker, c: Conditional, body: prism.Node, m
     let indent: Vec<u8> = Vec.filled(checker.col(start), ' ')
     let (body_begin, body_end) = range(body)
     let (condition_begin, condition_end) = range(c.predicate)
-    let comment = checker.comment_at(checker.line(start))
+    let comment = checker.comments.at(checker.line(start))
     let heredocs = checker.heredoc_ranges(c.node)
 
     let head = keyword.to_vec()
@@ -1321,7 +1083,7 @@ priv fn Checker.block_form(checker: Checker, c: Conditional, body: prism.Node, m
 }
 
 priv fn Checker.too_long_due_to_comment_after_modifier(checker: Checker, start: u64, comment: rn.directives.comments.Comment) -> bool {
-    let .Some(max) = checker.cop.max else { return false }
+    let .Some(max) = checker.cop.settings.max else { return false }
     let source_length = checker.measured_line(checker.line(start)).char_count().to_i64()
     let comment_length = checker.measured_text(comment.begin, comment.end).char_count().to_i64()
     source_length - comment_length <= max && max <= source_length
@@ -1349,7 +1111,7 @@ priv fn Checker.heredoc_ranges(checker: Checker, root: prism.Node) -> Vec<(u64, 
     let ranges: Vec<(u64, u64)> = []
     for id in root.index()..root.end() {
         let node = root.t.at(id)
-        if id != root.index() && !rn.cops.style_while_until_modifier.statement_modifier.is_on_stack(node) { continue }
+        if id != root.index() && !rn.cops.mixins.statement_modifier.is_on_stack(node) { continue }
         if checker.heredoc_range(node) is .Some(found) { ranges.push(found) }
     }
     [r for r in ranges if !std.slice.any(ranges, { o => inside(r, o) })]
