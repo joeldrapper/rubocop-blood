@@ -520,7 +520,7 @@ priv fn Checker.element_source(checker: Checker, node: prism.Node, delims: ([u8]
     }
     if node.as_symbol_node() is .Some(s) && s.opening_loc().is_none() {
         let value = checker.value(s.unescaped(), s.is_forced_utf8_encoding(), s.content_loc(), delims)
-        return .Some(symbol_inspect(value, rn.cops.style_string_literals.utf8_external()))
+        return .Some(rn.cops.util.ruby_inspect.sym_inspect(value, .Utf8))
     }
     let (begin, end) = range(node)
     .Some(checker.text(begin, end))
@@ -615,75 +615,3 @@ fn quote(value: [u8]) -> Vec<u8> {
     out.push('\'')
     move out
 }
-
-/// Ruby identifier characters: ASCII alphanumerics and `_`, and printable
-/// non-ASCII characters (Ruby 3.3 also leaves a symbol holding U+0085
-/// unquoted, though `String#inspect` escapes it).
-priv fn ident_char(c: u32) -> bool {
-    if c < 128 { std.text.is_ascii_alnum(c.to_u8()) || c == '_' } else { rn.unicode.is_print(c) || c == 0x85 }
-}
-
-priv fn ident(s: str) -> bool {
-    let first = true
-    for c in rs.text.chars(s) {
-        if !ident_char(c) || (first && c >= '0' && c <= '9') { return false }
-        first = false
-    }
-    !first
-}
-
-/// Whether `Symbol#inspect` prints `s` without quotes.
-priv fn plain_symbol(s: str) -> bool {
-    if rs.seq.contains(OPERATORS, s) { return true }
-    if rs.text.strip_prefix(s, "$$") is .Some(rest) {
-        if rest.len() == 1 && "~*$$?!@/\\;,.=:<>\"&`'+0_".contains(rest) { return true }
-        if !rest.is_empty() && std.slice.all(std.bytes.of_str(rest), { b => std.text.is_ascii_digit(b) }) { return true }
-        if rs.text.strip_prefix(rest, "-") is .Some(option) {
-            let chars = rs.text.chars(option)
-            return chars.len() == 1 && ident_char(chars[0])
-        }
-        return ident(rest)
-    }
-    if rs.text.strip_prefix(s, "@@") is .Some(rest) { return ident(rest) }
-    if rs.text.strip_prefix(s, "@") is .Some(rest) { return ident(rest) }
-    let bytes = std.bytes.of_str(s)
-    let suffixed = bytes.len() > 0 && (bytes[bytes.len() - 1] == '?' || bytes[bytes.len() - 1] == '!' || bytes[bytes.len() - 1] == '=')
-    ident(if suffixed { s[..s.len() - 1] } else { s })
-}
-
-/// `Symbol#inspect` for a `%i` element's value.
-///
-/// With a non-UTF-8 `Encoding.default_external` (the result encoding of
-/// `inspect`), a symbol with non-ASCII characters is always quoted and
-/// every non-ASCII character is escaped.
-fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
-    let s = std.text.from_utf8_lossy(value)
-    if (utf8_external || std.text.is_ascii(s)) && plain_symbol(s) { return std.bytes.of_str(":${s}") }
-    let ascii = std.text.is_ascii(s)
-    let out = ":\""
-    let chars = rs.text.chars(s)
-    for i in 0..chars.len() {
-        let c = chars[i]
-        match c {
-            '"' => out.push("\\\"")
-            '\\' => out.push("\\\\")
-            '#' if i + 1 < chars.len() && (chars[i + 1] == '{' || chars[i + 1] == '$' || chars[i + 1] == '@') => out.push("\\#")
-            '\n' => out.push("\\n")
-            '\t' => out.push("\\t")
-            '\r' => out.push("\\r")
-            '\x0c' => out.push("\\f")
-            '\x0b' => out.push("\\v")
-            '\x08' => out.push("\\b")
-            '\x07' => out.push("\\a")
-            '\x1b' => out.push("\\e")
-            c if c < 128 && !rn.unicode.is_print(c) && ascii => { out.push("\\x${rs.fmt(c.to_u64(), "02X")}") }
-            c if (!rn.unicode.is_print(c) || (!utf8_external && c >= 128)) && c < 0x10000 => { out.push("\\u${rs.fmt(c.to_u64(), "04X")}") }
-            c if !rn.unicode.is_print(c) || !utf8_external && c >= 128 => { out.push("\\u{${rs.fmt(c.to_u64(), "X")}}") }
-            c => out.push_scalar(c)
-        }
-    }
-    out.push_scalar('"')
-    std.bytes.of_str(out)
-}
-
-priv const OPERATORS: [str; 28] = ["[]", "[]=", "!", "!=", "!~", "%", "&", "*", "**", "+", "+@", "-", "-@", "/", "<", "<<", "<=", "<=>", "==", "===", "=~", ">", ">=", ">>", "^", "`", "|", "~"]
