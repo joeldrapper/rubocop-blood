@@ -2,217 +2,132 @@ namespace rn.cops.gemspec_development_dependencies
 
 pub const COP_NAME: str = "Gemspec/DevelopmentDependencies"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.GemspecDevelopmentDependencies), notes: "0 diffs: spec corpus (g01-g04), 10 corpus variants (copdiff + difftest), fixtures in Gemfile/gems.rb/*.gemspec for EnforcedStyle Gemfile/gems.rb/gemspec (plus invalid and not-in-SupportedStyles), AllowedGems none/nil/string/list/symbols/hash/mixed types/escaped values, Include override, csend, cbase, directives, _1/it at 2.6/3.4, dstr/%-literals/?a/__FILE__, heredocs (empty, multi-line, continuations, Parser's <<~ dedent quirk), CRLF, iso-8859-1/binary/invalid UTF-8; no autocorrect upstream" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.GemspecDevelopmentDependencies), notes: "0 diffs: spec corpus (g01-g04), 10 corpus variants (copdiff + difftest), fixtures in Gemfile/gems.rb/*.gemspec for EnforcedStyle Gemfile/gems.rb/gemspec (plus invalid and not-in-SupportedStyles), AllowedGems none/nil/string/list/symbols/hash/mixed types/escaped values, Include override, csend, cbase, directives, _1/it at 2.6/3.4, dstr/%-literals/?a/__FILE__, heredocs (empty, multi-line, continuations, Parser's <<~ dedent quirk), CRLF, iso-8859-1/binary/invalid UTF-8; no autocorrect upstream" }
 
-@derive(Copy)
-pub struct DevelopmentDependencies {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match options.get("EnforcedStyle") {
+        .Some(.Str(style) | .Sym(style)) => style.clone()
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    if style != "Gemfile" && style != "gems.rb" && style != "gemspec" { return .Err("unsupported EnforcedStyle ${style}") }
+    if !options.strings("SupportedStyles").contains(style) { return .Err("EnforcedStyle ${style} not in SupportedStyles") }
+    let allowed = rn.cops.bundler_gem_comment.gem_declaration.string_values(options, "AllowedGems")
+    if allowed.any({ gem => !std.bytes.is_ascii(gem) }) { return .Err("non-ASCII AllowedGems entry") }
+    .Ok(.GemspecDevelopmentDependencies(Box.new(Configured { is_gemspec: style == "gemspec", message: "Specify development dependencies in ${style}.", allowed })))
 }
 
-@derive(Copy, Eq)
-pub enum Style {
-    /// `Gemfile` or `gems.rb`: report `add_development_dependency`.
-    Gemfile
-    /// `gemspec`: report `gem`.
-    Gemspec
-}
-
-pub struct Cfg {
-    style: Style
+pub struct Configured {
+    /// Whether they belong in the gemspec, or in a `Gemfile` or `gems.rb`.
+    is_gemspec: bool
     message: str
-    /// The string entries of `Array(AllowedGems)` (all ASCII).
+    /// `AllowedGems`
     allowed: Vec<Vec<u8>>
 }
 
-pub const STYLES: [str; 3] = ["Gemfile", "gems.rb", "gemspec"]
-
-pub fn DevelopmentDependencies.name(self_: DevelopmentDependencies) -> str from {} { COP_NAME }
-
-pub fn DevelopmentDependencies.configure(self_: DevelopmentDependencies, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let name = match cop_config.get("EnforcedStyle") {
-        .Some(rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s)) => s.clone()
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_option(other)}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if !cop.declares_misplaced_gem(call, file) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        offenses.push(rn.offense.Offense.new(COP_NAME, cop.message.clone(), begin, end))
     }
-    if !rs.seq.contains(STYLES, name) { return .Err("unsupported EnforcedStyle ${rs.debug_option(cop_config.get("EnforcedStyle"))}") }
-    // `supported_styles` is `SupportedStyles` mapped `to_sym`.
-    if !cop_config.strings("SupportedStyles").contains(name) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
-    let style = if name == "gemspec" { Style.Gemspec } else { Style.Gemfile }
-    let allowed: Vec<Vec<u8>> = []
-    if cop_config.get("AllowedGems") is .Some(gems) {
-        for v in gems.to_array() {
-            // Only strings can equal a `str` value.
-            if v is rn.config.value.Value.Str(s) {
-                if !rs.text.is_ascii(s) { return .Err("non-ASCII AllowedGems entry") }
-                allowed.push(std.bytes.of_str(s))
-            }
-        }
-    }
-    .Ok(rn.cops.ConfiguredCop.GemspecDevelopmentDependenciesCfg(Box.new(Cfg { style, message: "Specify development dependencies in ${name}.", allowed })))
+    move offenses
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, source: file.source, file_path: file.path })
-    for (_, node) in file.nodes().calls() { w.check(w_cx, node) }
-    w.offenses
+/// `(send _ :add_development_dependency (str #forbidden_gem? ...) _? _?)` or
+/// `(send _ :gem (str #forbidden_gem? ...))`
+priv fn Configured.declares_misplaced_gem(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> bool needs { prism.C } {
+    let name = call.name().as_slice()
+    if name != (if cop.is_gemspec { b"gem"[..] } else { b"add_development_dependency"[..] }) || call.is_safe_navigation() { return false }
+    let arguments = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(call)
+    if arguments.is_empty() || arguments.len() > (if cop.is_gemspec { 1 } else { 3 }) { return false }
+    let .Some(gem) = str_value(arguments[0], file) else { return false }
+    !cop.allowed.any({ allowed => allowed[..] == gem[..] })
 }
 
-/// Whether Parser splits the literal into one `str` per source line: a raw
-/// line end before the end of its content splits it, unless the literal
-/// interpolates and an odd run of backslashes escapes it (a line
-/// continuation). Parser's buffer turns `\r\n` into `\n`, so a `\r`
-/// right before the line end does not end the backslash run.
-pub fn splits_lines(opening: [u8], content: [u8]) -> bool {
-    let plain = opening.starts_with(b"'") || opening.starts_with(b"%q") || (opening.starts_with(b"<<") && rs.seq.contains(opening, '\''))
-    let backslashes: i32 = 0
-    let i1_: u64 = 0
-    for x2_ in content {
-        let (i, b) = (i1_, x2_)
-        i1_ += 1
-        match b {
-            '\n' if i + 1 < content.len() && (plain || backslashes % 2 == 0) => return true
-            '\\' => { backslashes += 1 }
-            '\r' if rs.seq.get(content, i + 1) == Option.Some('\n') => {}
-            _ => { backslashes = 0 }
-        }
+/// The value of a Parser `str`.
+priv fn str_value(node: prism.Node, file: rn.cops.FileContext) -> Option<Vec<u8>> needs { prism.C } {
+    if node.kind() == .SourceFileNode { return .Some(std.bytes.of_str(file.path)) }
+    if node.as_interpolated_string_node() is .Some(heredoc) { return heredoc_value(heredoc, file.source) }
+    let string = node.as_string_node()?
+    if string.opening_loc() is .Some(opening) {
+        let content = string.content_loc().as_slice()
+        // An empty heredoc is a `dstr` without children.
+        if content.is_empty() && opening.as_slice().starts_with(b"<<") || is_split(opening.as_slice(), content) { return .None }
+    }
+    .Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_value(file.source, string))
+}
+
+/// Whether Parser has a `dstr` of lines for a literal: a line break splits it,
+/// unless a backslash escapes that or it is the last character.
+priv fn is_split(opening: [u8], content: [u8]) -> bool {
+    let is_raw = opening.starts_with(b"'") || opening.starts_with(b"%q") || opening.starts_with(b"<<") && std.bytes.rfind_byte(opening, '\'').is_some()
+    let at = std.bytes.find_byte(content, 0, content.len(), '\n')
+    while at + 1 < content.len() {
+        if is_raw || !rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(content, at) { return true }
+        at = std.bytes.find_byte(content, at + 1, content.len(), '\n')
     }
     false
 }
 
-/// The indentation (in columns, a tab to the next multiple of 8) of a
-/// heredoc line, `None` for a blank line.
-pub fn indent(line: [u8]) -> Option<u64> {
-    let col: u64 = 0
-    for b in line {
-        match b {
-            ' ' => { col += 1 }
-            '\t' => { col = (col / 8 + 1) * 8 }
-            '\r' | '\n' => return .None
-            _ => return .Some(col)
-        }
-    }
-    .None
-}
-
-/// How many leading whitespace bytes a dedent by `level` columns removes.
-pub fn dedented(line: [u8], level: u64) -> u64 {
-    let col: u64 = 0
-    let n: u64 = 0
-    for b in line {
-        let next = match b {
-            ' ' => col + 1
-            '\t' => (col / 8 + 1) * 8
-            _ => break
-        }
-        if next > level { break }
-        col = next
-        n += 1
-    }
-    n
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    source: view rn.source.SourceFile
-    /// What `__FILE__` stands for.
-    file_path: [u8]
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The value of a Parser `str` node, or `None` for anything else.
-pub fn Walker.str_value(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Vec<u8>> needs { prism.C } {
-    if node.as_source_file_node().is_some() { return .Some(self__cx.file_path.to_vec()) }
-    if node.as_interpolated_string_node() is .Some(h) { return self_.heredoc_value(self__cx, h) }
-    let s = (match node.as_string_node() { .Some(t3_) => t3_, .None => return .None })
-    let opening = ((match s.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None }) ?? b"")
-    // An empty heredoc is a childless `dstr`.
-    if opening.starts_with(b"<<") && s.content_loc().as_slice().is_empty() { return .None }
-    // A literal with a line end that splits it is a `dstr`.
-    if splits_lines(opening, s.content_loc().as_slice()) { return .None }
-    .Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s))
-}
-
-/// Prism splits a multi-line `<<~` heredoc into one part per line; with
-/// no interpolation and no line end that splits it (only continuations),
-/// Parser's node is one `str` of the parts' values.
-pub fn Walker.heredoc_value(self_: Walker, self__cx: WalkerCx, h: prism.InterpolatedStringNode) -> Option<Vec<u8>> {
-    let opening = (match h.opening_loc() { .Some(t4_) => t4_, .None => return .None }).as_slice()
+/// The value of a `<<~` heredoc whose lines all continue the first, which is one
+/// `str` in Parser, where Prism has a part for each line.
+priv fn heredoc_value(heredoc: prism.InterpolatedStringNode, source: rn.source.SourceFile) -> Option<Vec<u8>> {
+    let opening = heredoc.opening_loc()?.as_slice()
     if !opening.starts_with(b"<<") { return .None }
-    let parts: Vec<prism.StringNode> = (match ({
-        let o7_: Vec<prism.StringNode> = []
-        let bad8_ = false
-        for p in h.parts().iter() {
-            let x6_ = (match p.as_string_node() { .Some(x9_) if (match x9_ { s => s.opening_loc().is_none() }) => Option.Some(x9_), _ => Option<prism.StringNode>.None })
-            let .Some(y_) = x6_ else {
-                bad8_ = true
-                break
-            }
-            o7_.push(y_)
-        }
-        if bad8_ { Option<Vec<prism.StringNode>>.None } else { Option<Vec<prism.StringNode>>.Some(o7_) }
-    }) { .Some(t5_) => t5_, .None => return .None })
-    let (first, last) = ((match rs.seq.first(parts) { .Some(t10_) => t10_, .None => return .None }), (match rs.seq.last(parts) { .Some(t11_) => t11_, .None => return .None }))
-    let (begin, end) = (first.content_loc().start(), last.content_loc().end())
-    if splits_lines(opening, self__cx.source.raw[begin..end]) { return .None }
-    // Prism dedents every line by the least indentation of all lines;
-    // Parser leaves the lines a continuation joins (they do not start a
-    // line) out of that minimum, then still dedents them. Each part is
-    // one source line.
-    let raws: Vec<[u8]> = []
-    for i in 0..parts.len() { raws.push(parts[i].content_loc().as_slice()) }
-    let (prism_level, parser_level) = (heredoc_value_level(raws, false), heredoc_value_level(raws, true))
+    let parts: Vec<prism.StringNode> = []
+    for part in heredoc.parts().iter() {
+        let part = part.as_string_node()?
+        if part.opening_loc().is_some() { return .None }
+        parts.push(part)
+    }
+    if parts.is_empty() { return .None }
+    if is_split(opening, source.raw[parts[0].content_loc().start()..parts[parts.len() - 1].content_loc().end()]) { return .None }
+    // Prism dedents each line by the least indentation of all. Parser leaves
+    // lines that continue another out of that, but dedents them too.
+    let lines = [part.content_loc().as_slice() for part in parts]
+    let prism_level = least_indentation(lines, true) ?? 0
+    let parser_level = std.num.max(least_indentation(lines, false) ?? 0, prism_level)
     let value: Vec<u8> = []
     for i in 0..parts.len() {
-        let raw = raws[i]
-        let unescaped = parts[i].unescaped()
-        let take = match (prism_level, parser_level) {
-            (.Some(a), .Some(b)) if b > a => dedented(raw, b) - dedented(raw, a)
-            _ => 0
-        }
-        let extra: u64 = 0
-        while extra < take && extra < unescaped.len() && (unescaped[extra] == ' ' || unescaped[extra] == '\t') { extra += 1 }
-        rs.bytes.extend(mut value, rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(self__cx.source, unescaped[extra..], parts[i].is_forced_utf8_encoding()))
+        let text = parts[i].unescaped()
+        let excess = dedented_length(lines[i], parser_level) - dedented_length(lines[i], prism_level)
+        let start: u64 = 0
+        while start < excess && start < text.len() && (text[start] == ' ' || text[start] == '\t') { start += 1 }
+        value.push_bytes(rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(source, text[start..], parts[i].is_forced_utf8_encoding()))
     }
     .Some(move value)
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { prism.C } {
-    if call.is_safe_navigation() { return }
-    let arity = match (self__cx.cfg.style, call.name().as_slice()) {
-        (Style.Gemfile, k33_) if k33_ == b"add_development_dependency" => rs.Range { start: 1, end: 3 + 1 }
-        (Style.Gemspec, k34_) if k34_ == b"gem" => rs.Range { start: 1, end: 1 + 1 }
-        _ => return
-    }
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
-    if !arity.contains(args.len()) { return }
-    let .Some(value) = self_.str_value(self__cx, args[0]) else { return }
-    // An ASCII entry equals a value only with the same bytes (Ruby's
-    // `String#==` across encodings agrees for ASCII-only strings).
-    if rs.bytes.among(self__cx.cfg.allowed, value) { return }
-    let (begin, end) = rn.shapes.send_range(call)
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, self__cx.cfg.message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
-}
-
-pub fn heredoc_value_continued(raws: [[u8]], i: u64) -> bool {
-    if i == 0 { return false }
-    let prev = raws[i - 1]
-    let prev = (rs.bytes.strip_suffix(prev, b"\n") ?? prev)
-    let prev = (rs.bytes.strip_suffix(prev, b"\r") ?? prev)
-    let n: u64 = 0
-    while n < prev.len() && prev[prev.len() - 1 - n] == '\\' { n += 1 }
-    n % 2 == 1
-}
-
-pub fn heredoc_value_level(raws: [[u8]], skip_continued: bool) -> Option<u64> {
+/// The least indentation, in columns, of the lines that are not blank.
+priv fn least_indentation(lines: [[u8]], counts_continued: bool) -> Option<u64> {
     let least: Option<u64> = .None
-    for i in 0..raws.len() {
-        if skip_continued && heredoc_value_continued(raws, i) { continue }
-        let .Some(n) = indent(raws[i]) else { continue }
-        if (least ?? n) >= n { least = .Some(n) }
+    for i in 0..lines.len() {
+        if !counts_continued && i > 0 && is_continued(lines[i - 1]) { continue }
+        let (columns, length) = indentation(lines[i], lines[i].len() * 8)
+        if length == lines[i].len() || lines[i][length] == '\r' || lines[i][length] == '\n' { continue }
+        if columns <= (least ?? columns) { least = .Some(columns) }
     }
     least
+}
+
+priv fn is_continued(line: [u8]) -> bool {
+    rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(line, if line.ends_with(b"\n") { line.len() - 1 } else { line.len() })
+}
+
+/// How many bytes a dedent by some columns takes from the start of a line.
+priv fn dedented_length(line: [u8], columns: u64) -> u64 { indentation(line, columns).1 }
+
+/// The spaces and tabs that start a line, up to `limit` columns: how many columns
+/// they take and how many they are. A tab goes to the next multiple of 8.
+priv fn indentation(line: [u8], limit: u64) -> (u64, u64) {
+    let column: u64 = 0
+    let length: u64 = 0
+    while length < line.len() && (line[length] == ' ' || line[length] == '\t') {
+        let next = if line[length] == ' ' { column + 1 } else { (column / 8 + 1) * 8 }
+        if next > limit { break }
+        column = next
+        length += 1
+    }
+    (column, length)
 }
