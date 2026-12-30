@@ -61,21 +61,21 @@ priv fn has_candidate(index: rn.cops.nodes.NodeIndex, kind: prism.Kind) -> bool 
     for id in index.ids_of(kind) {
         let node = index.node(id)
         if node.as_if_node() is .Some(conditional) {
-            if is_call_on(conditional.statements(), conditional.predicate()) { return true }
+            if is_body_on(conditional.statements(), conditional.predicate()) { return true }
             // Only a ternary's `else` counts.
             if conditional.if_keyword_loc().is_none()
                 && conditional.subsequent() is .Some(next)
                 && next.as_else_node() is .Some(otherwise)
-                && is_call_on(otherwise.statements(), conditional.predicate()) { return true }
+                && is_body_on(otherwise.statements(), conditional.predicate()) { return true }
         } else if node.as_unless_node() is .Some(conditional) {
-            if is_call_on(conditional.statements(), conditional.predicate()) { return true }
+            if is_body_on(conditional.statements(), conditional.predicate()) { return true }
         }
     }
     false
 }
 
-priv fn is_call_on(body: Option<prism.StatementsNode>, checked: prism.Node) -> bool {
-    body is .Some(statements) && statements.body().len() == 1 && has_receiver(statements.body().at(0)) && may_be_same(root(statements.body().at(0)), root(checked))
+priv fn is_body_on(body: Option<prism.StatementsNode>, checked: prism.Node) -> bool {
+    body is .Some(statements) && statements.body().len() == 1 && may_call(statements.body().at(0), checked)
 }
 
 /// Whether an operand of an `&&` may be a call on another operand of the same
@@ -91,17 +91,11 @@ priv fn has_and_candidate(index: rn.cops.nodes.NodeIndex) -> bool {
         let .Some(both) = index.node(id).as_and_node() else { continue }
         for operand in [both.left(), both.right()] {
             if operand.kind() == .AndNode { continue }
-            if operands.any({ other => are_related(operand, other) }) { return true }
+            if operands.any({ other => may_call(without_parentheses(operand), other) || may_call(without_parentheses(other), operand) }) { return true }
             operands.push(operand)
         }
     }
     false
-}
-
-/// Whether one of two operands may be a call on the other.
-priv fn are_related(a: prism.Node, b: prism.Node) -> bool {
-    let (inner_a, inner_b) = (without_parentheses(a), without_parentheses(b))
-    has_receiver(inner_a) && may_be_same(root(inner_a), root(b)) || has_receiver(inner_b) && may_be_same(root(inner_b), root(a))
 }
 
 priv fn without_parentheses(node: prism.Node) -> prism.Node {
@@ -111,20 +105,37 @@ priv fn without_parentheses(node: prism.Node) -> prism.Node {
     node
 }
 
-priv fn has_receiver(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.receiver().is_some() }
-
-/// What a chain of calls starts from.
-priv fn root(node: prism.Node) -> prism.Node {
-    let at = node
-    while at.as_call_node() is .Some(call) && call.receiver() is .Some(receiver) { at = receiver }
-    at
+/// Whether `chain` may be a call, or a chain of them, on what `checked` checks:
+/// that node itself or, for `!foo`, `foo.nil?` and `!foo.nil?`, its receiver.
+priv fn may_call(chain: prism.Node, checked: prism.Node) -> bool {
+    let at = chain
+    while at.as_call_node() is .Some(call) && call.receiver() is .Some(receiver) {
+        let variable = checked
+        loop {
+            if may_equal(receiver, variable) { return true }
+            let .Some(check) = variable.as_call_node() else { break }
+            let name = check.name().as_slice()
+            if name != b"!" && name != b"nil?" { break }
+            let .Some(inner) = check.receiver() else { break }
+            variable = inner
+        }
+        at = receiver
+    }
+    false
 }
 
-/// Whether the roots of two chains may be equal, which those of equal nodes
-/// are: not when they are different names.
-priv fn may_be_same(a: prism.Node, b: prism.Node) -> bool {
+/// Whether two nodes may be equal, going by the names of their calls and of
+/// what those start from.
+priv fn may_equal(a: prism.Node, b: prism.Node) -> bool {
+    let (a, b) = (a, b)
+    while a.as_call_node() is .Some(first) && b.as_call_node() is .Some(second) {
+        if first.name().as_slice() != second.name().as_slice() { return false }
+        let .Some(receiver) = first.receiver() else { return second.receiver().is_none() }
+        let .Some(other) = second.receiver() else { return false }
+        a = receiver
+        b = other
+    }
     if a.kind() != b.kind() { return !is_name(a) || !is_name(b) }
-    if a.as_call_node() is .Some(first) && b.as_call_node() is .Some(second) { return first.name().as_slice() == second.name().as_slice() }
     !is_name(a) || a.location().as_slice() == b.location().as_slice()
 }
 
