@@ -22,6 +22,49 @@ blood test --skip-tag integration   # unit tests
 blood test --tag integration        # runs target/release/rubocop-blood
 ```
 
+## Trying the shared AST extension
+
+This experiment requires a source checkout, 64-bit CRuby with development
+headers, and the pinned versions of RuboCop (1.92.3), rubocop-ast (1.53.0),
+parser (3.3.14.0) and Prism (2.1.0). After building the CLI, use the Ruby that
+will run the workers to build and test the extension.
+
+```sh
+ruby script/build_ast.rb
+ruby bench/shared_ast.rb
+RUBOCOP_BLOOD_SHARED_AST=1 RUBOCOP_BLOOD_STATS=1 target/release/rubocop-blood
+```
+
+The extension lives under `libexec/` in a directory for the host and Ruby ABI.
+It is off by default and isn't bundled in the platform gems. On the Rails
+corpus it avoided parsing some files in Ruby, but building Ruby objects and
+sending the tree still cost enough to make overall timings close. Measure
+the full command with and without the flag. The count on stderr is per
+worker and includes repeat inspections after correction.
+
+For each forked worker the runner opens one file in a private directory.
+The worker inherits a read-only descriptor and the helper unlinks the file.
+The runner sends the ordinary v8 request including source. Before sending,
+it may write a complete postorder translation of the current Prism tree
+to the shared file and publish the request sequence number last. Only one
+request is outstanding per worker. The extension checks the sequence,
+format and size before reading the mapping. No process follows pointers
+into another process. No cop results survive an inspection.
+
+`src/bridge/ast.blood` translates supported syntax into child values,
+source ranges and constructor calls. `ext/shared_ast/src/build.blood`
+decodes them using RuboCop's builder. `ext/shared_ast/shim.c` keeps the
+objects visible to Ruby's GC and catches Ruby exceptions before returning
+to Blood. Keep the slot numbers in sync with `ruby/shared_ast.rb` and
+change the format marker in both reader and writer when changing the layout.
+
+If the extension cannot load or a file cannot be translated in full,
+the worker uses its normal parser. This includes unsupported syntax,
+non-ASCII text, CRLF, diagnostics, and regexps requiring Ruby validation.
+Pass a directory to `ruby bench/shared_ast.rb` to compare additional files
+against separately parsed RuboCop trees. Only the temporary fixtures are
+autocorrected.
+
 ## Environment
 
 - `RUBOCOP_BLOOD_BRIDGE_ONLY=1`: run every cop in the Ruby bridge (no
@@ -29,6 +72,11 @@ blood test --tag integration        # runs target/release/rubocop-blood
 - `RUBOCOP_BLOOD_STATS=1`: print the bridge's share of the wall time, the
   first worker's boot time and where the bridge's time went on stderr.
 - `RUBOCOP_BLOOD_WORKERS=N`: bridge workers (default: number of cores).
+- `RUBOCOP_BLOOD_FORK=0` starts independent Ruby workers. By default
+  rubocop-blood forks them from the configuration helper after discovery
+  when it can, so RuboCop and the project's extensions load once. Use
+  `RUBOCOP_BLOOD_STATS=1` to see how many workers forked. The bridge
+  breakdown sums times across workers, so it can exceed wall time.
 - `RUBOCOP_BLOOD_WORKER=path`: use this `worker.rb` instead of the
   embedded one (development).
 - `RUBOCOP_BLOOD_CONFIG_HELPER=path`: the `config_helper.rb` to use. By

@@ -326,7 +326,18 @@ priv fn Inspection.pass(inspection: Inspection, mut worker: Worker, source: rn.s
     let syntax = Syntax {}
     if !split.bridged.is_empty() {
         syntax = inspection.check_syntax(mut worker.profile, source, tree, reading, team, split.bridged, directives)
-        if syntax.settled { split.bridged = [] }
+        if context.selection.native_only && !syntax.settled {
+            // Prism may have a usable tree even when we can't reproduce
+            // Ruby's regexp validation. Inspect that tree but never rewrite
+            // a file whose syntax is uncertain.
+            let skip_file = !reading.is_native() || plan.autocorrect.is_some()
+            let what = if skip_file { "file" } else { "Lint/Syntax" }
+            let reason = if syntax.unknown.is_empty() { reading.bridge_reason() } else { syntax.unknown.clone() }
+            let shown = context.env.smart_path(rn.runner.report.shown_path(path))
+            report.printed.stderr.push("rubocop-blood: --native-only skipped ${what} for ${shown} (${reason}).\n")
+            if skip_file { return .Some(Pass { offenses: [], corrector: .None }) }
+        }
+        if syntax.settled || context.selection.native_only { split.bridged = [] }
         if syntax.offenses.is_some() { split = Split {} }
     }
     if !split.bridged.is_empty() {
@@ -380,7 +391,7 @@ priv fn Inspection.pass(inspection: Inspection, mut worker: Worker, source: rn.s
     let bridge_printed = context.printed()
     if !split.bridged.is_empty() {
         let start = std.sys.Clock.now()
-        let answer = rn.runner.bridged.investigate(context, mut worker.registered, plan, path, source, split.bridged, directives, !native.corrections.is_empty())
+        let answer = rn.runner.bridged.investigate(context, mut worker.registered, plan, path, source, tree, split.bridged, directives, !native.corrections.is_empty())
         report.bridge_us += (std.sys.Clock.now() - start) / 1000
         if answer.crash is .Some(crash) {
             report.fatal = .Some(crash.clone())
@@ -519,6 +530,11 @@ priv fn Inspection.team(inspection: Inspection, directives: Option<view rn.direc
     let plan = inspection.plan
     let indexes = plan.team.clone()
     if directives is .Some(read) { indexes.append_copy(plan.standby_opt_ins(read.opt_in_cops())) }
+    // Keep the full registry for configuration and directives. Filter after
+    // opt-ins so a rubocop:enable cannot reintroduce a Ruby cop.
+    if inspection.context.selection.native_only {
+        indexes.retain({ i => plan.cops[i].native.is_some() || plan.cops[i].name == rn.runner.selection.SYNTAX_COP })
+    }
     [rn.runner.native.Member { place, cop: plan.cops[indexes[place]] } for place in 0..indexes.len()]
 }
 
@@ -539,6 +555,9 @@ priv fn Inspection.split(inspection: Inspection, team: [rn.runner.native.Member]
         if cop.expected_bridged && config.filter_relevant_file(cop.filter, inspection.path) { rn.runner.selection.expected_native_failed(cop.name, cop.bridged_because, config) }
         let native = native_file && cop.native is .Some(configured) && !configured.bridges_file(source.raw)
         if !native {
+            // Even a configured native cop can defer a particular file.
+            // Lint/Syntax gets a chance to answer with Prism below.
+            if inspection.context.selection.native_only && cop.name != rn.runner.selection.SYNTAX_COP { continue }
             split.bridged.push(member)
         } else if cop.corrects {
             split.correcting.push(member)

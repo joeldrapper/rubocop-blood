@@ -1,0 +1,527 @@
+/// Encode only complete, diagnostic-free translations. Child values precede
+/// their parent so the extension needs no pointers into the runner's heap.
+/// The map and node numbers index MAPS and TYPES in ruby/shared_ast.rb.
+namespace rn.bridge.ast
+
+// Slot layout in SharedAST#build. A node opcode is the index of its Ruby symbol.
+const MAP_PLAIN: u32 = 8
+const MAP_COLLECTION: u32 = 9
+const MAP_SEND: u32 = 10
+const MAP_CONSTANT: u32 = 11
+const MAP_VARIABLE: u32 = 12
+const MAP_OPERATOR: u32 = 13
+const MAP_DEFINITION: u32 = 14
+const MAP_METHOD_DEFINITION: u32 = 15
+const MAP_KEYWORD: u32 = 16
+const MAP_CONDITION: u32 = 17
+const MAP_TERNARY: u32 = 18
+
+const BEGIN: u32 = 23
+const SEND: u32 = 24
+const CSEND: u32 = 25
+const STR: u32 = 26
+const SYM: u32 = 27
+const INT: u32 = 28
+const ARRAY: u32 = 29
+const HASH: u32 = 30
+const PAIR: u32 = 31
+const CONST: u32 = 32
+const LVAR: u32 = 33
+const IVAR: u32 = 34
+const LVASGN: u32 = 35
+const IVASGN: u32 = 36
+const SELF: u32 = 37
+const NIL: u32 = 38
+const TRUE: u32 = 39
+const FALSE: u32 = 40
+const MODULE: u32 = 41
+const CLASS: u32 = 42
+const DEF: u32 = 43
+const DEFS: u32 = 44
+const ARGS: u32 = 45
+const ARG: u32 = 46
+const BLOCK: u32 = 47
+const BLOCK_PASS: u32 = 48
+const CBASE: u32 = 49
+const CASGN: u32 = 50
+const OR_ASGN: u32 = 51
+const OPTARG: u32 = 52
+const RESTARG: u32 = 53
+const KWARG: u32 = 54
+const KWOPTARG: u32 = 55
+const KWRESTARG: u32 = 56
+const BLOCKARG: u32 = 57
+const SPLAT: u32 = 58
+const KWSPLAT: u32 = 59
+const AND: u32 = 60
+const OR: u32 = 61
+const ZSUPER: u32 = 62
+const SUPER: u32 = 63
+const YIELD: u32 = 64
+const RETURN: u32 = 65
+const IF: u32 = 66
+const DSTR: u32 = 67
+
+@derive(Copy)
+priv struct Span { a: u32, b: u32 }
+
+priv fn absent() -> Span { Span { a: std.u32.MAX, b: 0 } }
+priv fn span(l: prism.Location) -> Span { Span { a: l.from, b: l.from+l.len } }
+priv fn maybe(l: Option<prism.Location>) -> Span {
+    if l is .Some(loc) { span(loc) } else { absent() }
+}
+
+priv struct Encoder { data: Vec<u8> = [] }
+
+pub fn encode(tree: prism.Tree) -> Option<Vec<u8>> {
+    // Parser locations count characters in the normalized source.
+    if !tree.is_success() || !tree.utf8 || !tree.warning_list.is_empty() || tree.like_parser
+        || tree.data.is_some() || tree.src.len() > 1048576 || !std.bytes.is_ascii(tree.src)
+        || tree.src.any({ c => c == '\r' || c == 0 }) { return .None }
+    let e = Encoder {}
+    e.data.push_u32_le(0x41535402)
+    e.data.push_u32_le(0)
+    for comment in tree.comment_list {
+        if comment.kind != .InlineComment { return .None }
+        e.data.push_u32_le(4)
+        e.data.push_u32_le(comment.start)
+        e.data.push_u32_le(comment.start + comment.len)
+    }
+    e.visit(tree.node().as_program_node()?.statements().as_node(), 0)?
+    let size = (e.data.len()-8)/4
+    if size > 1048576 || !rn.runner.syntax.parses_alike(tree, tree.src) { return .None }
+    e.data.put_u32_le(4, size.to_u32())
+    .Some(move e.data)
+}
+
+priv fn Encoder.text(mut e: Encoder, op: u32, l: prism.Location) {
+    e.data.push_u32_le(op)
+    e.data.push_u32_le(l.from)
+    e.data.push_u32_le(l.from+l.len)
+}
+
+priv fn Encoder.node(mut e: Encoder, kind: u32, children: u64, map: u32, fields: [Span]) {
+    e.data.push_u32_le(kind)
+    e.data.push_u32_le(children.to_u32())
+    e.data.push_u32_le(map)
+    e.data.push_u32_le(fields.len().to_u32())
+    for field in fields {
+        e.data.push_u32_le(field.a)
+        e.data.push_u32_le(field.b)
+    }
+}
+
+priv fn Encoder.optional(mut e: Encoder, n: Option<prism.Node>, d: u64) -> Option<()> {
+    if n is .Some(child) { e.visit(child, d)? } else { e.data.push_u32_le(0) }
+    .Some(())
+}
+
+priv fn Encoder.list(mut e: Encoder, items: prism.NodeList, d: u64) -> Option<()> {
+    for i in 0..items.len() { e.visit(items.at(i), d)? }
+    .Some(())
+}
+
+priv fn Encoder.visit(mut e: Encoder, n: prism.Node, depth: u64) -> Option<()> {
+    if depth > 64 || e.data.len() > 4194304 { return .None }
+    let d = depth + 1
+    let loc = n.location()
+    let expr = span(loc)
+    match n.kind() {
+        .StatementsNode => {
+            let body = n.as_statements_node()?.body()
+            if body.len() == 0 { return .None }
+            e.list(body, d)?
+            if body.len() > 1 { e.node(BEGIN, body.len(), MAP_COLLECTION, [absent(), absent(), expr]) }
+        }
+        .CallNode => e.send(n.as_call_node()?, d)?
+        .StringNode => {
+            let s = n.as_string_node()?
+            if s.content_loc().as_slice().any({ c => c == '\n' }) { return .None }
+            let open = s.opening_loc()?
+            let close = s.closing_loc()?
+            if (open.as_slice() != b"'" && open.as_slice() != b"\"") || close.as_slice() != open.as_slice()
+                || s.unescaped() != s.content_loc().as_slice() { return .None }
+            e.text(1, s.content_loc())
+            e.node(STR, 1, MAP_COLLECTION, [span(open), span(close), expr])
+        }
+        .InterpolatedStringNode => {
+            let s = n.as_interpolated_string_node()?
+            let open = s.opening_loc()?
+            if open.as_slice() != b"\"" || loc.as_slice().any({ c => c == '\n' }) { return .None }
+            for part in s.parts().iter() {
+                if part.as_string_node() is .Some(text) {
+                    if text.unescaped() != text.location().as_slice() { return .None }
+                    e.text(1, text.location())
+                    e.node(STR, 1, MAP_COLLECTION, [absent(), absent(), span(text.location())])
+                } else {
+                    let embedded = part.as_embedded_statements_node()?
+                    let body = embedded.statements()?.body()
+                    e.list(body, d)?
+                    e.node(BEGIN, body.len(), MAP_COLLECTION, [span(embedded.opening_loc()), span(embedded.closing_loc()), span(embedded.location())])
+                }
+            }
+            e.node(DSTR, s.parts().len(), MAP_COLLECTION, [span(open), span(s.closing_loc()?), expr])
+        }
+        .SymbolNode => {
+            let s = n.as_symbol_node()?
+            if s.unescaped() != s.content_loc().as_slice() { return .None }
+            e.text(2, s.content_loc())
+            if s.opening_loc() is .Some(open) {
+                if open.as_slice() != b":" || s.closing_loc().is_some() { return .None }
+                e.node(SYM, 1, MAP_COLLECTION, [span(open), absent(), expr])
+            } else {
+                if s.closing_loc()?.as_slice() != b":" { return .None }
+                e.node(SYM, 1, MAP_COLLECTION, [absent(), absent(), span(s.content_loc())])
+            }
+        }
+        .IntegerNode => {
+            let digits = loc.as_slice()
+            if digits.is_empty() || (digits.len() > 1 && digits[0] == '0')
+                || !digits.all({ c => std.text.is_ascii_digit(c) }) { return .None }
+            e.text(3, loc)
+            e.node(INT, 1, MAP_OPERATOR, [absent(), expr])
+        }
+        .ArrayNode => {
+            let a = n.as_array_node()?
+            if a.opening_loc() is .Some(open) && open.as_slice() != b"[" { return .None }
+            e.list(a.elements(), d)?
+            e.node(ARRAY, a.elements().len(), MAP_COLLECTION, [maybe(a.opening_loc()), maybe(a.closing_loc()), expr])
+        }
+        .HashNode => {
+            let h = n.as_hash_node()?
+            e.list(h.elements(), d)?
+            e.node(HASH, h.elements().len(), MAP_COLLECTION, [span(h.opening_loc()), span(h.closing_loc()), expr])
+        }
+        .KeywordHashNode => {
+            let items = n.as_keyword_hash_node()?.elements()
+            e.list(items, d)?
+            e.node(HASH, items.len(), MAP_COLLECTION, [absent(), absent(), expr])
+        }
+        .AssocNode => {
+            let a = n.as_assoc_node()?
+            e.visit(a.key(), d)?
+            e.visit(a.value(), d)?
+            let op = a.operator_loc() ?? a.key().as_symbol_node()?.closing_loc()?
+            e.node(PAIR, 2, MAP_OPERATOR, [span(op), expr])
+        }
+        .ConstantReadNode => {
+            e.data.push_u32_le(0)
+            e.text(2, loc)
+            e.node(CONST, 2, MAP_CONSTANT, [absent(), expr, expr])
+        }
+        .ConstantPathNode => {
+            let c = n.as_constant_path_node()?
+            e.scope(c, d)?
+            e.text(2, c.name_loc())
+            e.node(CONST, 2, MAP_CONSTANT, [span(c.delimiter_loc()), span(c.name_loc()), expr])
+        }
+        .LocalVariableReadNode | .InstanceVariableReadNode => {
+            e.text(2, loc)
+            e.node(if n.kind() == .LocalVariableReadNode { LVAR } else { IVAR }, 1, MAP_VARIABLE, [expr, expr])
+        }
+        .LocalVariableWriteNode => {
+            let w = n.as_local_variable_write_node()?
+            e.text(2, w.name_loc())
+            e.visit(w.value(), d)?
+            e.node(LVASGN, 2, MAP_VARIABLE, [span(w.name_loc()), expr, span(w.operator_loc())])
+        }
+        .InstanceVariableWriteNode => {
+            let w = n.as_instance_variable_write_node()?
+            e.text(2, w.name_loc())
+            e.visit(w.value(), d)?
+            e.node(IVASGN, 2, MAP_VARIABLE, [span(w.name_loc()), expr, span(w.operator_loc())])
+        }
+        .SelfNode => e.node(SELF, 0, MAP_PLAIN, [expr])
+        .NilNode => e.node(NIL, 0, MAP_PLAIN, [expr])
+        .TrueNode => e.node(TRUE, 0, MAP_PLAIN, [expr])
+        .FalseNode => e.node(FALSE, 0, MAP_PLAIN, [expr])
+        .ModuleNode => {
+            let m = n.as_module_node()?
+            e.visit(m.constant_path(), d)?
+            e.optional(m.body(), d)?
+            e.node(MODULE, 2, MAP_DEFINITION, [span(m.module_keyword_loc()), absent(), span(m.constant_path().location()), span(m.end_keyword_loc())])
+        }
+        .ClassNode => {
+            let c = n.as_class_node()?
+            e.visit(c.constant_path(), d)?
+            e.optional(c.superclass(), d)?
+            e.optional(c.body(), d)?
+            e.node(CLASS, 3, MAP_DEFINITION, [span(c.class_keyword_loc()), maybe(c.inheritance_operator_loc()), span(c.constant_path().location()), span(c.end_keyword_loc())])
+        }
+        .DefNode => {
+            let f = n.as_def_node()?
+            if f.equal_loc().is_some() || f.name().as_slice() != f.name_loc().as_slice() { return .None }
+            if f.receiver() is .Some(receiver) { e.visit(receiver, d)? }
+            e.text(2, f.name_loc())
+            e.args(f.parameters(), f.lparen_loc(), f.rparen_loc(), d)?
+            e.optional(f.body(), d)?
+            let method = f.receiver().is_some()
+            e.node(if method { DEFS } else { DEF }, if method { 4 } else { 3 }, MAP_METHOD_DEFINITION,
+                [span(f.def_keyword_loc()), maybe(f.operator_loc()), span(f.name_loc()), span(f.end_keyword_loc()?), absent(), absent()])
+        }
+        .ConstantWriteNode | .ConstantPathWriteNode | .InstanceVariableOrWriteNode => e.assignment(n, d, expr)?
+        _ => e.argument_or_control(n, d, expr)?
+    }
+    .Some(())
+}
+
+priv fn Encoder.assignment(mut e: Encoder, n: prism.Node, d: u64, expr: Span) -> Option<()> {
+    match n.kind() {
+        .ConstantWriteNode => {
+            let w = n.as_constant_write_node()?
+            e.data.push_u32_le(0)
+            e.text(2, w.name_loc())
+            e.visit(w.value(), d)?
+            e.node(CASGN, 3, MAP_CONSTANT, [absent(), span(w.name_loc()), expr, span(w.operator_loc())])
+        }
+        .ConstantPathWriteNode => {
+            let w = n.as_constant_path_write_node()?
+            let c = w.target()
+            e.scope(c, d)?
+            e.text(2, c.name_loc())
+            e.visit(w.value(), d)?
+            e.node(CASGN, 3, MAP_CONSTANT, [span(c.delimiter_loc()), span(c.name_loc()), expr, span(w.operator_loc())])
+        }
+        .InstanceVariableOrWriteNode => {
+            let w = n.as_instance_variable_or_write_node()?
+            let name = span(w.name_loc())
+            e.text(2, w.name_loc())
+            e.node(IVASGN, 1, MAP_VARIABLE, [name, name])
+            e.visit(w.value(), d)?
+            e.node(OR_ASGN, 2, MAP_VARIABLE, [name, expr, span(w.operator_loc())])
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+priv fn Encoder.argument_or_control(mut e: Encoder, n: prism.Node, d: u64, expr: Span) -> Option<()> {
+    let loc = n.location()
+    match n.kind() {
+        .RequiredParameterNode => e.arg(ARG, loc, expr)
+        .OptionalParameterNode => {
+            let p = n.as_optional_parameter_node()?
+            e.text(2, p.name_loc())
+            e.visit(p.value(), d)?
+            e.node(OPTARG, 2, MAP_VARIABLE, [span(p.name_loc()), expr, span(p.operator_loc())])
+        }
+        .RestParameterNode => e.arg(RESTARG, n.as_rest_parameter_node()?.name_loc()?, expr)
+        .RequiredKeywordParameterNode => e.arg(KWARG, loc.chop(), expr)
+        .OptionalKeywordParameterNode => {
+            let p = n.as_optional_keyword_parameter_node()?
+            let name = p.name_loc().chop()
+            e.text(2, name)
+            e.visit(p.value(), d)?
+            e.node(KWOPTARG, 2, MAP_VARIABLE, [span(name), expr])
+        }
+        .KeywordRestParameterNode => e.arg(KWRESTARG, n.as_keyword_rest_parameter_node()?.name_loc()?, expr)
+        .BlockParameterNode => e.arg(BLOCKARG, n.as_block_parameter_node()?.name_loc()?, expr)
+        .SplatNode => {
+            let s = n.as_splat_node()?
+            e.visit(s.expression()?, d)?
+            e.node(SPLAT, 1, MAP_OPERATOR, [span(s.operator_loc()), expr])
+        }
+        .AssocSplatNode => {
+            let s = n.as_assoc_splat_node()?
+            e.visit(s.value()?, d)?
+            e.node(KWSPLAT, 1, MAP_OPERATOR, [span(s.operator_loc()), expr])
+        }
+        .AndNode => {
+            let a = n.as_and_node()?
+            e.visit(a.left(), d)?
+            e.visit(a.right(), d)?
+            e.node(AND, 2, MAP_OPERATOR, [span(a.operator_loc()), expr])
+        }
+        .OrNode => {
+            let a = n.as_or_node()?
+            e.visit(a.left(), d)?
+            e.visit(a.right(), d)?
+            e.node(OR, 2, MAP_OPERATOR, [span(a.operator_loc()), expr])
+        }
+        .ParenthesesNode => {
+            let p = n.as_parentheses_node()?
+            let body = p.body()?.as_statements_node()?.body()
+            e.list(body, d)?
+            e.node(BEGIN, body.len(), MAP_COLLECTION, [span(p.opening_loc()), span(p.closing_loc()), expr])
+        }
+        .ForwardingSuperNode => {
+            let s = n.as_forwarding_super_node()?
+            if s.block().is_some() { return .None }
+            e.node(ZSUPER, 0, MAP_KEYWORD, [span(s.keyword_loc()), absent(), absent(), expr])
+        }
+        .SuperNode => {
+            let s = n.as_super_node()?
+            if s.block().is_some() { return .None }
+            e.keyword(SUPER, s.arguments(), s.keyword_loc(), maybe(s.lparen_loc()), maybe(s.rparen_loc()), expr, d)?
+        }
+        .YieldNode => {
+            let s = n.as_yield_node()?
+            e.keyword(YIELD, s.arguments(), s.keyword_loc(), maybe(s.lparen_loc()), maybe(s.rparen_loc()), expr, d)?
+        }
+        .ReturnNode => {
+            let r = n.as_return_node()?
+            e.keyword(RETURN, r.arguments(), r.keyword_loc(), absent(), absent(), expr, d)?
+        }
+        .IfNode => {
+            let branch = n.as_if_node()?
+            let other: Option<prism.ElseNode> = .None
+            if branch.subsequent() is .Some(next) { other = .Some(next.as_else_node()?) }
+            e.condition(branch.predicate(), branch.statements(), other, branch.if_keyword_loc(),
+                branch.then_keyword_loc(), branch.end_keyword_loc(), false, expr, d)?
+        }
+        .UnlessNode => {
+            let branch = n.as_unless_node()?
+            e.condition(branch.predicate(), branch.statements(), branch.else_clause(), .Some(branch.unless_keyword_loc()),
+                branch.then_keyword_loc(), branch.end_keyword_loc(), true, expr, d)?
+        }
+        .LambdaNode => {
+            let l = n.as_lambda_node()?
+            let arrow = span(l.operator_loc())
+            e.data.push_u32_le(0)
+            e.data.push_u32_le(8)
+            e.node(SEND, 2, MAP_SEND, [absent(), arrow, absent(), absent(), arrow])
+            e.block_args(l.parameters(), d)?
+            e.optional(l.body(), d)?
+            e.node(BLOCK, 3, MAP_COLLECTION, [span(l.opening_loc()), span(l.closing_loc()), expr])
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+priv fn Encoder.args(mut e: Encoder, params: Option<prism.ParametersNode>, left: Option<prism.Location>, right: Option<prism.Location>, d: u64) -> Option<()> {
+    let count: u64 = 0
+    let expr = absent()
+    if params is .Some(p) {
+        expr = span(p.location())
+        count = p.requireds().len() + p.optionals().len() + p.posts().len() + p.keywords().len()
+        e.list(p.requireds(), d)?
+        e.list(p.optionals(), d)?
+        if p.rest() is .Some(rest) {
+            e.visit(rest, d)?
+            count += 1
+        }
+        e.list(p.posts(), d)?
+        e.list(p.keywords(), d)?
+        if p.keyword_rest() is .Some(rest) {
+            e.visit(rest, d)?
+            count += 1
+        }
+        if p.block() is .Some(block) {
+            e.visit(block, d)?
+            count += 1
+        }
+    }
+    if left is .Some(l) { expr = Span { a: l.from, b: span(right?).b } }
+    e.node(ARGS, count, MAP_COLLECTION, [maybe(left), maybe(right), expr])
+    .Some(())
+}
+
+priv fn Encoder.send(mut e: Encoder, c: prism.CallNode, d: u64) -> Option<()> {
+    let name = c.message_loc()?
+    let index = c.opening_loc() is .Some(open) && open.as_slice() == b"["
+    e.optional(c.receiver(), d)?
+    if index {
+        if c.name().as_slice() != b"[]" && c.name().as_slice() != b"[]=" { return .None }
+        e.data.push_u32_le(if c.is_attribute_write() { 6 } else { 5 })
+    } else if c.is_attribute_write() {
+        e.text(1, name)
+        e.data.push_u32_le(7)
+    } else {
+        if c.name().as_slice() != name.as_slice() { return .None }
+        e.text(2, name)
+    }
+    let count: u64 = 2
+    let last = span(name).b
+    if c.arguments() is .Some(args) {
+        e.list(args.arguments(), d)?
+        count += args.arguments().len()
+        last = span(args.location()).b
+    }
+    if c.block() is .Some(block) && block.as_block_argument_node() is .Some(pass) {
+        e.visit(pass.expression()?, d)?
+        e.node(BLOCK_PASS, 1, MAP_OPERATOR, [span(pass.operator_loc()), span(pass.location())])
+        count += 1
+        last = span(pass.location()).b
+    }
+    if c.closing_loc() is .Some(close) { last = span(close).b }
+    let expr = span(c.location())
+    let literal = c.block().is_some() && c.block()?.kind() == .BlockNode
+    let call = if literal { Span { a: expr.a, b: last } } else { expr }
+    let open = if index { absent() } else { maybe(c.opening_loc()) }
+    let close = if index { absent() } else { maybe(c.closing_loc()) }
+    let kind: u32 = if c.is_safe_navigation() { CSEND } else { SEND }
+    if c.is_attribute_write() {
+        e.node(kind, count, MAP_SEND, [maybe(c.call_operator_loc()), span(name), open, close, call, span(c.equal_loc()?)])
+    } else {
+        e.node(kind, count, MAP_SEND, [maybe(c.call_operator_loc()), span(name), open, close, call])
+    }
+    if literal {
+        let b = c.block()?.as_block_node()?
+        e.block_args(b.parameters(), d)?
+        e.optional(b.body(), d)?
+        e.node(BLOCK, 3, MAP_COLLECTION, [span(b.opening_loc()), span(b.closing_loc()), expr])
+    }
+    .Some(())
+}
+
+priv fn Encoder.scope(mut e: Encoder, c: prism.ConstantPathNode, d: u64) -> Option<()> {
+    if c.parent() is .Some(parent) { e.visit(parent, d)? }
+    else { e.node(CBASE, 0, MAP_PLAIN, [span(c.delimiter_loc())]) }
+    .Some(())
+}
+
+priv fn Encoder.arg(mut e: Encoder, kind: u32, name: prism.Location, expr: Span) {
+    e.text(2, name)
+    e.node(kind, 1, MAP_VARIABLE, [span(name), expr])
+}
+
+priv fn Encoder.keyword(mut e: Encoder, kind: u32, args: Option<prism.ArgumentsNode>, keyword: prism.Location, left: Span, right: Span, expr: Span, d: u64) -> Option<()> {
+    let count: u64 = 0
+    if args is .Some(a) {
+        e.list(a.arguments(), d)?
+        count = a.arguments().len()
+    }
+    e.node(kind, count, MAP_KEYWORD, [span(keyword), left, right, expr])
+    .Some(())
+}
+
+priv fn Encoder.block_args(mut e: Encoder, parameters: Option<prism.Node>, d: u64) -> Option<()> {
+    if parameters is .Some(params) {
+        let p = params.as_block_parameters_node()?
+        if p.locals().len() != 0 { return .None }
+        e.args(p.parameters(), p.opening_loc(), p.closing_loc(), d)
+    } else { e.args(.None, .None, .None, d) }
+}
+
+priv fn Encoder.condition(mut e: Encoder, predicate: prism.Node, body: Option<prism.StatementsNode>,
+    other: Option<prism.ElseNode>, keyword: Option<prism.Location>, then: Option<prism.Location>,
+    end: Option<prism.Location>, invert: bool, expr: Span, d: u64) -> Option<()> {
+    e.visit(predicate, d)?
+    let yes: Option<prism.Node> = .None
+    let no: Option<prism.Node> = .None
+    let otherwise = absent()
+    if body is .Some(stmts) { yes = .Some(stmts.as_node()) }
+    if other is .Some(branch) {
+        otherwise = span(branch.else_keyword_loc())
+        if branch.statements() is .Some(stmts) { no = .Some(stmts.as_node()) }
+    }
+    e.optional(if invert { no } else { yes }, d)?
+    e.optional(if invert { yes } else { no }, d)?
+    if keyword.is_none() {
+        e.node(IF, 3, MAP_TERNARY, [span(then?), otherwise, expr])
+    } else if end.is_none() {
+        e.node(IF, 3, MAP_KEYWORD, [span(keyword?), absent(), absent(), expr])
+    } else {
+        let separator = maybe(then)
+        if then.is_none() {
+            // Parser records a semicolon immediately following the predicate.
+            let i = predicate.location().end()
+            let src = predicate.t.src
+            while i < expr.b.to_u64() && rn.cops.util.is_space(src[i]) { i += 1 }
+            if i < expr.b.to_u64() && src[i] == ';' { separator = Span { a: i.to_u32(), b: i.to_u32()+1 } }
+        }
+        e.node(IF, 3, MAP_CONDITION, [span(keyword?), separator, otherwise, span(end?), expr])
+    }
+    .Some(())
+}

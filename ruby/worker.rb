@@ -1,11 +1,12 @@
 # frozen_string_literal: true
 
-# rubocop-blood bridge worker. Protocol v5, NOT FROZEN; see
+# rubocop-blood bridge worker. Protocol v8, NOT FROZEN; see
 # docs/bridge-protocol.md for the wire format.
 #
 #   ruby ruby/worker.rb
 #
-# Reads requests on stdin and writes one response line per request on stdout.
+# Reads one request at a time on the control socket or on stdin and
+# writes one response line per request to the socket or stdout.
 # The process is long-lived: it loads RuboCop once, then inspects any number
 # of files with configs the client registers once and refers to by id.
 #
@@ -16,12 +17,14 @@
 
 BOOT_T0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
 
-# Keep the protocol channels to ourselves: anything a cop prints with `puts`
-# (or C code writes to fd 1) goes to stderr, and nothing can read our input.
-PROTO_IN = $stdin.dup.binmode
-PROTO_OUT = $stdout.dup.binmode
-$stdout.reopen($stderr)
-$stdin.reopen(File::NULL)
+if $PROGRAM_NAME == __FILE__
+  # Keep the protocol channels to ourselves: anything a cop prints with
+  # puts (or C code writes to fd 1) goes to stderr.
+  input = $stdin.dup.binmode
+  output = $stdout.dup.binmode
+  $stdout.reopen($stderr)
+  $stdin.reopen(File::NULL)
+end
 
 # A compile cache for the Ruby the worker loads (RuboCop, its cops,
 # plugins), as bootsnap's is: compiled instruction sequences go to the
@@ -70,7 +73,7 @@ end
 require 'json'
 # The pinned RuboCop (DECISIONS.md), unless a bundle already chose one: under
 # `bundle exec` the project's Gemfile.lock decides, as it does for upstream.
-unless defined?(Bundler)
+unless defined?(Bundler) || defined?(RuboCop::Version)
   begin
     gem 'rubocop', ENV.fetch('RUBOCOP_BLOOD_RUBOCOP_VERSION', '1.92.3')
   rescue Gem::LoadError
@@ -85,6 +88,53 @@ require 'timeout'
 
 module RuboCopBloodWorker
   PROTOCOL_VERSION = 8
+
+  def self.run(input, output, shared = nil)
+    Server.new(input, output, shared).run
+  rescue ProtocolError, JSON::ParserError => e
+    warn "rubocop-blood worker #{Process.pid}: protocol error: #{e.message}"
+    exit 3
+  rescue Errno::EPIPE, Errno::ECONNRESET
+    exit 0
+  end
+
+  # rubocop-ast already defers converting Prism tokens to Parser tokens.
+  # Also defer allocating the Prism tokens themselves. Use the same source
+  # buffer and parser options for both operations, including partial_script,
+  # the target Ruby version and encoding. Never retain the parse result in
+  # the deferred block. Preparsed input keeps the upstream path.
+  module LazyLex
+    def tokenize_deferred(source_buffer)
+      return super unless @parser.equal?(Prism)
+
+      @source_buffer = source_buffer
+      source = source_buffer.source
+      options = prism_options
+      offsets = build_offset_cache(source)
+      if (shared = Thread.current[:rubocop_blood_ast]) && (built = shared.build(source_buffer, @builder))
+        return [*built, lex_later(source_buffer, options, offsets)]
+      end
+      result = unwrap(Prism.parse(source, **options), offsets)
+      ast = build_ast(result.value, offsets) if result.success?
+      [ast, build_comments(result.comments, offsets), lex_later(source_buffer, options, offsets)]
+    ensure
+      @source_buffer = nil
+    end
+
+    private
+
+    def lex_later(buffer, options, offsets)
+      lambda do
+        tokens = Prism.lex(buffer.source, **options).value
+        deferred_tokens(buffer, tokens, offsets).call
+      end
+    end
+  end
+
+  # These are private methods of the pinned translation parser.
+  if RuboCop::AST::Version::STRING == '1.53.0' && Prism::VERSION == '2.1.0'
+    RuboCop::AST::PrismLazyTokens.prepend(LazyLex)
+  end
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -256,6 +306,9 @@ module RuboCopBloodWorker
     # holds the plugins' settings.
     def integrate_plugins(plugins)
       return if plugins.nil? || plugins.empty?
+      # A worker forked from the config helper inherits its loaded plugins.
+      plugins = plugins - RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
+      return if plugins.empty?
 
       INTEGRATED_PLUGINS[JSON.generate(plugins)] ||=
         RuboCop::Plugin.integrate_plugins(RuboCop::Config.new({}, ''), plugins)
@@ -397,7 +450,8 @@ module RuboCopBloodWorker
   end
 
   class Server
-    def initialize(input, output)
+    def initialize(input, output, shared = nil)
+      @shared = shared
       @in = input
       @out = output
       @configs = {}
@@ -416,6 +470,7 @@ module RuboCopBloodWorker
         write(response)
         break if header['op'] == 'shutdown'
       end
+      @shared&.report
     end
 
     private
@@ -523,7 +578,11 @@ module RuboCopBloodWorker
 
       t0 = RuboCopBloodWorker.now_us
       begin
-        ps = processed_source(entry, path, src)
+        ps = if @shared
+               @shared.during(header.fetch('seq'), path, src) { processed_source(entry, path, src) }
+             else
+               processed_source(entry, path, src)
+             end
         install_disabled_ranges(ps, header['disabled'])
         t1 = RuboCopBloodWorker.now_us
         cops = cop_set.cops_for(path)
@@ -876,12 +935,4 @@ module RuboCopBloodWorker
   end
 end
 
-begin
-  RuboCopBloodWorker::Server.new(PROTO_IN, PROTO_OUT).run
-rescue RuboCopBloodWorker::ProtocolError, JSON::ParserError => e
-  # The stream is out of sync; there is no way to answer the request.
-  warn "rubocop-blood worker #{Process.pid}: protocol error: #{e.message}"
-  exit 3
-rescue Errno::EPIPE
-  exit 0
-end
+RuboCopBloodWorker.run(input, output) if $PROGRAM_NAME == __FILE__

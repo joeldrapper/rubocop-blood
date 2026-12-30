@@ -52,10 +52,39 @@ what RuboCop 1.92.3 does.
 
 ## Plugins and your own cops
 
-They work, configured as they are now. Extensions such as rubocop-rails and
-rubocop-rspec, and cops you wrote yourself, run in Ruby on the real RuboCop, next to
-the compiled ones. They take the time they always took, so a project with many of
-them gains less: with its own configuration, Discourse takes 8.1 s instead of 13.7 s.
+Keep your existing `.rubocop.yml`. RuboCop runs your custom cops and plugins
+such as rubocop-rails and rubocop-rspec in Ruby alongside the compiled cops.
+When possible, workers fork from the process that loaded your plugins. With
+the pinned Prism parser, workers also wait until a cop asks for tokens before
+building the token list. Each run checks the files again, so a custom cop can
+use information from outside the file.
+
+On 3,144 Rails files, a full check took 1.22 s with one custom cop and 2.22 s
+with rubocop-rails, rubocop-performance and rubocop-rspec together. Both
+figures are medians of three runs of the compiled CLI on a 16-core Mac,
+including startup. Set `RUBOCOP_BLOOD_STATS=1` to see how much time your
+project spends in Ruby.
+
+Source builds can also try [sharing the native parse tree with Ruby](docs/development.md#trying-the-shared-ast-extension).
+This experiment is off by default and isn't bundled in the gem. It avoided
+some parsing but made little difference to the total time on Rails.
+
+### A quick local check
+
+Use `--native-only` (or `--native`) to skip checks that need a Ruby worker.
+Keep the full command in CI.
+
+```sh
+rubocop-blood --native-only    # local, partial check
+rubocop-blood                  # full check, including Ruby cops
+```
+
+This option is specific to rubocop-blood. It still loads your configuration
+and plugins, which can run Ruby code.
+If it cannot verify syntax, it warns on stderr and runs other native checks
+where possible. Autocorrect leaves those files untouched. As with `--only`,
+it leaves disable comments alone because a skipped cop may need them.
+The exit status only covers the checks that ran.
 
 ## Not supported yet
 

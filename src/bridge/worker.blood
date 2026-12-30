@@ -1,7 +1,7 @@
-/// One Ruby worker process (`ruby ruby/worker.rb`) and its pipe.
+/// One Ruby worker process and its pipes or Unix socket.
 ///
 /// The thread that wants an answer writes the request and reads the response
-/// itself. Both pipes are non-blocking and one deadline covers both, so a
+/// itself. I/O is non-blocking and one deadline covers both, so a
 /// worker that stops reading can't block the caller past the timeout.
 namespace rn.bridge.worker
 
@@ -120,9 +120,39 @@ pub struct SpawnOptions {
     pub timeout: Option<std.time.Duration> = .None
 }
 
+/// Standalone workers use pipes. Forked workers use a private Unix socket
+/// and are reaped by the configuration helper after the pool shuts down.
+struct Child {
+    pid: u64
+    /// Exactly one process or one socket.
+    process: Vec<std.sys.IoChild> = Vec.new_linear()
+    socket: Option<std.os.Fd> = .None
+    ast: Option<std.os.Fd> = .None
+}
+
+priv fn Child.write_some(mut child: Child, data: [u8]) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Some(socket) = child.socket else { return child.process[0].write_some(data)? }
+    match try std.os.send(socket, data) {
+        .Ok(n) => n
+        .Err(e) => fail std.sys.io_of(e.code, "worker")
+    }
+}
+
+priv fn Child.read_stdout_within(mut child: Child, mut input: std.bytes.Bytes, wait: u64) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Some(socket) = child.socket else { return child.process[0].read_stdout_within(mut input, wait)? }
+    std.sys.read_fd_within(socket.borrow().raw_fd(), "worker", mut input, wait, false)?
+}
+
+priv fn Child.close(move child: Child) needs { std.sys.Process, std.os.Libc } {
+    let Child { process, socket, ast, .. } = move child
+    if move ast is .Some(fd) { std.os.close_quiet(move fd) }
+    process.drain_with { move p => { let _ = try std.sys.IoChild.close_exit(move p) } }
+    if move socket is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
 /// A running worker: use it up with `Worker.shutdown` or `Worker.kill`.
 pub struct Worker {
-    priv child: std.sys.IoChild
+    priv child: Child
     /// What the worker wrote that no response has used yet.
     priv input: std.bytes.Bytes
     /// No line ends in `input` before this.
@@ -138,13 +168,23 @@ pub struct Worker {
 /// Spawns a worker and waits for its handshake, giving up
 /// (`ErrorKind.Stopped`) soon after `stop` is set. The worker given up on finds
 /// its pipes closed and exits.
-pub fn Worker.launch(launch: Launch, options: SpawnOptions, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn Worker.launch(launch: Launch, options: SpawnOptions, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     let io = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     let child = match move try std.sys.spawn_io(launch.command(options.cwd), io) {
         .Ok(child) => child
         .Err(e) => return .Err(error(.Other, rn.errno.message(e.kind)))
     }
-    let worker = Worker { child, input: std.bytes.Bytes.with_capacity(1 << 16), timeout: options.timeout }
+    let connected = Child { pid: child.pid().to_u64() }
+    connected.process.push_linear(move child)
+    handshake(move connected, options.timeout, stop)
+}
+
+pub fn Worker.forked(move socket: std.os.Fd, move file: Option<std.os.Fd>, pid: u64, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    handshake(Child { socket: .Some(move socket), ast: move file, pid }, timeout, stop)
+}
+
+priv fn handshake(move child: Child, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let worker = Worker { child, input: std.bytes.Bytes.with_capacity(1 << 16), timeout }
     let hello = std.json.Doc.new()
     if worker.read(worker.deadline(), stop, mut hello) is .Err(e) {
         if e.kind == .Stopped { worker.abandon() } else { worker.kill() }
@@ -161,10 +201,20 @@ pub fn Worker.launch(launch: Launch, options: SpawnOptions, stop: Atomic<bool>) 
     .Ok(move worker)
 }
 
+/// Publish only a complete translation for the upcoming inspect request.
+pub fn Worker.publish(worker: Worker, tree: prism.Tree) needs { std.os.Libc } {
+    let .Some(fd) = worker.child.ast else { return }
+    let .Some(data) = rn.bridge.ast.encode(tree) else { return }
+    if (try fd.pwrite(data, 8)).ok() != .Some(data.len()) { return }
+    let seq: Vec<u8> = []
+    seq.push_u64_le(worker.seq + 1)
+    let _ = try fd.pwrite(seq, 0)
+}
+
 /// Sends one request and waits for its response, which replaces `response`.
 /// `Err` means the worker is unusable (died or desynchronised); a failed
 /// request is `Ok` with `"ok": false`.
-pub fn Worker.request(mut worker: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+pub fn Worker.request(mut worker: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     let deadline = worker.deadline()
     worker.send(op, move header, payload, deadline)?
     let never = std.sync.Atomic.new(false)
@@ -174,7 +224,7 @@ pub fn Worker.request(mut worker: Worker, op: str, move header: rn.bridge.protoc
 }
 
 /// Like `request`, but a `"ok": false` response is an error too.
-pub fn Worker.request_ok(mut worker: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+pub fn Worker.request_ok(mut worker: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     worker.request(op, move header, payload, mut response)?
     let answer = response.root()
     if rn.bridge.protocol.is_true(answer, "ok") { return .Ok(()) }
@@ -183,7 +233,7 @@ pub fn Worker.request_ok(mut worker: Worker, op: str, move header: rn.bridge.pro
 
 /// Registers a config, first dropping the `evict`ed ones (and their cop
 /// sets).
-pub fn Worker.register_config(mut worker: Worker, id: u64, config_json: [u8], evict: [u64], mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+pub fn Worker.register_config(mut worker: Worker, id: u64, config_json: [u8], evict: [u64], mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     let header = rn.bridge.protocol.Header.new()
     header.put_u64("config", id)
     if !evict.is_empty() { header.put_u64s("evict", evict) }
@@ -196,7 +246,7 @@ priv fn Worker.deadline(worker: Worker) -> Option<u64> needs { std.sys.Clock } {
 }
 
 /// Writes a request without waiting for its response.
-priv fn Worker.send(mut worker: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, deadline: Option<u64>) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+priv fn Worker.send(mut worker: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, deadline: Option<u64>) -> Result<(), WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     worker.seq += 1
     header.put_str("op", op)
     header.put_u64("seq", worker.seq)
@@ -213,7 +263,7 @@ const FIRST_PAUSE_NS: i64 = 20_000
 const LONGEST_PAUSE_NS: i64 = 1_000_000
 
 /// Writes a request. A worker that died is left for the read to report.
-priv fn Worker.write(mut worker: Worker, message: [u8], deadline: Option<u64>) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+priv fn Worker.write(mut worker: Worker, message: [u8], deadline: Option<u64>) -> Result<(), WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     if worker.gone { return .Err(error(.BrokenPipe, "worker input closed")) }
     let written: u64 = 0
     // When the pipe was first found full, and how long to sleep then.
@@ -247,7 +297,7 @@ priv fn Worker.write(mut worker: Worker, message: [u8], deadline: Option<u64>) -
 const STOP_CHECK_NS: u64 = 10_000_000
 
 /// Reads one response. `stop` is only looked at while there is none.
-priv fn Worker.read(mut worker: Worker, deadline: Option<u64>, stop: Atomic<bool>, mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+priv fn Worker.read(mut worker: Worker, deadline: Option<u64>, stop: Atomic<bool>, mut response: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     if worker.gone { return .Err(error(.UnexpectedEof, "worker exited")) }
     loop {
         let end = std.bytes.find_byte(worker.input, worker.scanned, worker.input.len(), '\n')
@@ -288,7 +338,7 @@ priv fn Worker.take_message(mut worker: Worker, len: u64, mut response: std.json
 /// Kills the worker at its deadline.
 priv fn Worker.timed_out(mut worker: Worker) -> WorkerError needs { std.sys.Process } {
     worker.gone = true
-    let _ = try std.sys.Process.kill(worker.child.pid().to_u64(), 9)
+    let _ = try std.sys.Process.kill(worker.child.pid, 9)
     let timeout = worker.timeout ?? std.time.Duration { ns: 0 }
     error(.TimedOut, "worker did not answer within ${std.text.fmt_f64_fixed_ties_even(timeout.ns.to_f64() / 1e9, 0)} s")
 }
@@ -296,9 +346,10 @@ priv fn Worker.timed_out(mut worker: Worker) -> WorkerError needs { std.sys.Proc
 /// The worker's output ended: how did it exit?
 priv fn Worker.exited(mut worker: Worker) -> WorkerError {
     worker.gone = true
+    if worker.child.process.is_empty() { return error(.UnexpectedEof, "worker exited") }
     let status = loop {
         // Its output can end before it does.
-        match try worker.child.wait_within(1_000_000_000) {
+        match try worker.child.process[0].wait_within(1_000_000_000) {
             .Ok(.Some(exit)) => break exit_text(exit)
             .Ok(.None) => continue
             .Err(_) => break ""
@@ -308,32 +359,38 @@ priv fn Worker.exited(mut worker: Worker) -> WorkerError {
 }
 
 /// Asks the worker to exit, without waiting: `Worker.end_shutdown` does.
-pub fn Worker.begin_shutdown(mut worker: Worker) needs { std.sys.Process, std.sys.Clock } {
+pub fn Worker.begin_shutdown(mut worker: Worker) needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     let _ = worker.send("shutdown", rn.bridge.protocol.Header.new(), .None, worker.deadline())
 }
 
 /// Waits for a worker told to exit (`Worker.begin_shutdown`) to answer and
 /// do so.
-pub fn Worker.end_shutdown(move worker: Worker) needs { std.sys.Process, std.sys.Clock } {
+pub fn Worker.end_shutdown(move worker: Worker) needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     let never = std.sync.Atomic.new(false)
     let answer = std.json.Doc.new()
     let _ = worker.read(worker.deadline(), never, mut answer)
-    let _ = try std.sys.IoChild.close_exit(move worker.child)
+    Child.close(move worker.child)
 }
 
-pub fn Worker.shutdown(move worker: Worker) needs { std.sys.Process, std.sys.Clock } {
+pub fn Worker.shutdown(move worker: Worker) needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     worker.begin_shutdown()
     Worker.end_shutdown(move worker)
 }
 
-pub fn Worker.kill(move worker: Worker) needs { std.sys.Process } {
-    let _ = try std.sys.Process.kill(worker.child.pid().to_u64(), 9)
-    let _ = try std.sys.IoChild.close_exit(move worker.child)
+pub fn Worker.kill(move worker: Worker) needs { std.sys.Process, std.os.Libc } {
+    let _ = try std.sys.Process.kill(worker.child.pid, 9)
+    Child.close(move worker.child)
 }
 
 /// Closes the pipes and lets the worker find out.
-priv fn Worker.abandon(move worker: Worker) needs { std.sys.Process } {
-    match move std.sys.IoChild.detach(move worker.child) {
+priv fn Worker.abandon(move worker: Worker) needs { std.sys.Process, std.os.Libc } {
+    let processes = std.mem.replace(mut worker.child.process, Vec.new_linear())
+    processes.drain_with { move process => detach(move process) }
+    Child.close(move worker.child)
+}
+
+priv fn detach(move process: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move process) {
         .Ok(_) => {}
         .Err(e) => {
             let std.sys.IoDetachError { child, error: _ } = move e
