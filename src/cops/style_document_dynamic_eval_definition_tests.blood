@@ -5,73 +5,71 @@ priv fn offenses(src: str) -> Vec<(u64, u64)> needs { std.sys.Env, std.sys.Fs, s
 }
 
 priv fn offenses_for(src: str, target: str) -> Vec<(u64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let done = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: ${target}\n", COP_NAME, rs.text.bytes(src))
-    let out: Vec<(u64, u64)> = []
-    for o in done.offenses { out.push((o.begin, o.end)) }
-    move out
+    let done = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: ${target}\n", COP_NAME, src)
+    [(offense.begin, offense.end) for offense in done.offenses]
 }
 
 test "registers undocumented heredoc" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let src: str = "class_eval <<-EOT, __FILE__, __LINE__ + 1\n  def #{m}(*a)\n    to_str.#{m}(*a)\n  end\nEOT\n"
-        assert (offenses(src)) == [(0, 10)]
+        let src = "class_eval <<-EOT, __FILE__, __LINE__ + 1\n  def #{m}(*a)\n    to_str.#{m}(*a)\n  end\nEOT\n"
+        assert offenses(src) == [(0, 10)]
     }
 }
 
 test "accepts inline and block docs" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let inline: str = "class_eval <<-EOT\n  def #{m}(*a) # def foo(*a)\n  end\nEOT\n"
-        assert (offenses(inline).is_empty())
-        let block: str = "class_eval <<-EOT\n  # def capitalize(*a)\n  # end\n  def #{m}(*a)\n  end\nEOT\n"
-        assert (offenses(block).is_empty())
-        let preceding: str = "class_eval(\n  # def capitalize(*a)\n  # end\n  <<-EOT\n    def #{m}(*a)\n    end\n  EOT\n)\n"
-        assert (offenses(preceding).is_empty())
-        let wrong: str = "class_eval <<-EOT\n  # def capitalize(*b)\n  def #{m}(*a)\n  end\nEOT\n"
-        assert (offenses(wrong)) == [(0, 10)]
+        let inline = "class_eval <<-EOT\n  def #{m}(*a) # def foo(*a)\n  end\nEOT\n"
+        assert offenses(inline).is_empty()
+        let block = "class_eval <<-EOT\n  # def capitalize(*a)\n  # end\n  def #{m}(*a)\n  end\nEOT\n"
+        assert offenses(block).is_empty()
+        let preceding = "class_eval(\n  # def capitalize(*a)\n  # end\n  <<-EOT\n    def #{m}(*a)\n    end\n  EOT\n)\n"
+        assert offenses(preceding).is_empty()
+        let wrong = "class_eval <<-EOT\n  # def capitalize(*b)\n  def #{m}(*a)\n  end\nEOT\n"
+        assert offenses(wrong) == [(0, 10)]
     }
 }
 
 test "ignores concatenation and safe navigation" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        assert (offenses("eval(\"a\" \"#{b}\")\n").is_empty())
-        assert (offenses("x&.eval(\"a#{b}\")\n").is_empty())
-        assert (offenses("x.eval(\"a#{b}\")\n")) == [(2, 6)]
+        assert offenses("eval(\"a\" \"#{b}\")\n").is_empty()
+        assert offenses("x&.eval(\"a#{b}\")\n").is_empty()
+        assert offenses("x.eval(\"a#{b}\")\n") == [(2, 6)]
     }
 }
 
 test "matcher is character based" {
-    let any = Tok { kind: TokKind.Any, quant: Quant.Plus }
-    assert (!search([any, any], units("é", false)))
-    assert (search([any, any], units("é", true)))
-    assert (search([any], units(b"a", false)))
-    assert (!search([any], units(b"\n", false)))
+    let any = Token { matches: .Any, times: .Plus }
+    assert !search([any, any], characters("é", false))
+    assert search([any, any], characters("é", true))
+    assert search([any], characters(b"a", false))
+    assert !search([any], characters(b"\n", false))
 }
 
 test "gsubs" {
-    assert (strip_comments(b"a  # b\n c # d")) == b"a\n c"
-    assert (strip_comments(b"a #{b} # c")) == b"a #{b}"
-    assert (strip_block_comment_markers(b"  # x")) == (Option<Vec<u8>>.Some(b" x".to_vec()))
-    assert (strip_block_comment_markers(b"  #{x}")) == Option<Vec<u8>>.None
-    assert (strip_block_comment_markers(b"=begin\n\n  # x\n=end\n")) == (Option<Vec<u8>>.Some(b"=begin\n x\n=end\n".to_vec()))
+    assert strip_comments(b"a  # b\n c # d") == b"a\n c"
+    assert strip_comments(b"a #{b} # c") == b"a #{b}"
+    assert strip_block_comment_markers(b"  # x") == .Some(b" x".to_vec())
+    assert strip_block_comment_markers(b"  #{x}") == .None
+    assert strip_block_comment_markers(b"=begin\n\n  # x\n=end\n") == .Some(b"=begin\n x\n=end\n".to_vec())
 }
 
 test "squiggly indentation is not a child" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         // Upstream's regexp is `.+\s+`: "x y" matches. A `\s+` for the
         // indentation before `#{a}` would need whitespace first.
-        assert (offenses("class_eval <<~EOT\n  #x y\n  #{a}\nEOT\n").is_empty())
-        assert (offenses("class_eval <<-EOT\n  #x y\n  #{a}\nEOT\n")) == [(0, 10)]
+        assert offenses("class_eval <<~EOT\n  #x y\n  #{a}\nEOT\n").is_empty()
+        assert offenses("class_eval <<-EOT\n  #x y\n  #{a}\nEOT\n") == [(0, 10)]
         // A tab the dedent can't remove stays.
-        assert (offenses("class_eval <<~EOT\n  #x y\n\t#{a}\nEOT\n")) == [(0, 10)]
+        assert offenses("class_eval <<~EOT\n  #x y\n\t#{a}\nEOT\n") == [(0, 10)]
     }
 }
 
 test "line continuations" {
-    assert (line_continuations_strs(b"ab\nc\n", b"a\\\nb\nc\n")) == [(10, 15, b"ab\n".to_vec()), (15, 17, b"c\n".to_vec())]
+    assert continued(b"ab\nc\n", b"a\\\nb\nc\n") == [(10, 15, b"ab\n".to_vec()), (15, 17, b"c\n".to_vec())]
     // `"".lines` is empty: a piece that is only a continuation is no `str`.
-    assert (line_continuations_strs(b"", b"\\\n").is_empty())
-    assert (line_continuations_strs(b"\nd\ne\n", b"\nd\\ne\n")) == [(10, 11, b"\n".to_vec()), (11, 16, b"d\ne\n".to_vec())]
-    assert (newline_escapes(b"a\\nb\\\\n\\n")) == 1
+    assert continued(b"", b"\\\n").is_empty()
+    assert continued(b"\nd\ne\n", b"\nd\\ne\n") == [(10, 11, b"\n".to_vec()), (11, 16, b"d\ne\n".to_vec())]
+    assert newline_escapes(b"a\\nb\\\\n\\n") == 1
 }
 
 test "whitequark lexer shapes" {
@@ -79,14 +77,14 @@ test "whitequark lexer shapes" {
         // Parser keeps the str after `#{a}` with its continuation, so the
         // regexp needs a backslash the comment lacks; the translation's
         // str is "  y\n".
-        let src: str = "class_eval <<~EOT\n  # x y\n  #{a}\\\n  y\nEOT\n"
-        assert (offenses_for(src, "3.2")) == [(0, 10)]
-        assert (offenses_for(src, "3.4").is_empty())
+        let src = "class_eval <<~EOT\n  # x y\n  #{a}\\\n  y\nEOT\n"
+        assert offenses_for(src, "3.2") == [(0, 10)]
+        assert offenses_for(src, "3.4").is_empty()
         // An escaped backslash ending a squiggly line has the value "\\\n":
         // the dedenter empties and drops it.
-        let src: str = "eval(\n  # a\n  # b\n  <<~A)\n    \n\\\\\n#{x}\nA\n"
-        assert (offenses_for(src, "3.2").is_empty())
-        assert (offenses_for(src, "3.4")) == [(0, 4)]
+        let src = "eval(\n  # a\n  # b\n  <<~A)\n    \n\\\\\n#{x}\nA\n"
+        assert offenses_for(src, "3.2").is_empty()
+        assert offenses_for(src, "3.4") == [(0, 4)]
     }
 }
 
@@ -94,19 +92,19 @@ test "whitequark nested heredoc bodies" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         // Parser's lexer reads an inner heredoc's body as the outer's text,
         // its interpolations (even a single-quoted body's) included.
-        let src: str = "class_eval <<~RUBY\n  # a x\n  # end\n  a #{<<~A}\n    in #{y}\n  A\n  end\nRUBY\n"
-        assert (offenses_for(src, "3.2")) == [(0, 10)]
-        assert (offenses_for(src, "3.4").is_empty())
-        let src: str = "class_eval <<~RUBY\n  # a x\n  # in x\n  # A\n  # end\n  a #{<<~'A'}\n    in #{y}\n  A\n  end\nRUBY\n"
-        assert (offenses_for(src, "3.2").is_empty())
-        assert (offenses_for(src, "3.4")) == [(0, 10)]
-        let src: str = "class_eval <<~RUBY\n  a #{<<~A} # doc\n    in #{y}\n  A\nRUBY\n"
-        assert (offenses_for(src, "3.2")) == [(0, 10)]
-        assert (offenses_for(src, "3.4").is_empty())
+        let src = "class_eval <<~RUBY\n  # a x\n  # end\n  a #{<<~A}\n    in #{y}\n  A\n  end\nRUBY\n"
+        assert offenses_for(src, "3.2") == [(0, 10)]
+        assert offenses_for(src, "3.4").is_empty()
+        let src = "class_eval <<~RUBY\n  # a x\n  # in x\n  # A\n  # end\n  a #{<<~'A'}\n    in #{y}\n  A\n  end\nRUBY\n"
+        assert offenses_for(src, "3.2").is_empty()
+        assert offenses_for(src, "3.4") == [(0, 10)]
+        let src = "class_eval <<~RUBY\n  a #{<<~A} # doc\n    in #{y}\n  A\nRUBY\n"
+        assert offenses_for(src, "3.2") == [(0, 10)]
+        assert offenses_for(src, "3.4").is_empty()
         // A body inside its own multiline interpolation is not reread.
-        let src: str = "class_eval <<~RUBY\n  #{foo(<<~A) # doc\n    #{bar}\n  A\n  }\n  #{baz}\nRUBY\n"
-        assert (offenses_for(src, "3.2")) == [(0, 10)]
-        assert (offenses_for(src, "3.4")) == [(0, 10)]
+        let src = "class_eval <<~RUBY\n  #{foo(<<~A) # doc\n    #{bar}\n  A\n  }\n  #{baz}\nRUBY\n"
+        assert offenses_for(src, "3.2") == [(0, 10)]
+        assert offenses_for(src, "3.4") == [(0, 10)]
     }
 }
 
@@ -117,22 +115,16 @@ test "dedenter" {
     assert v == b"ab\n"
     let v = b"\\\n".to_vec()
     d.dedent(mut v)
-    assert (v.is_empty())
+    assert v.is_empty()
     let v = b"\t".to_vec()
     d.dedent(mut v)
     assert v == b"\t"
-    assert (escape(b"\\n")) == (1, '\\')
-    assert (escape(b"040")) == (3, ' ')
-    assert (escape(b"u{9}")) == (4, '\t')
+    assert escape(b"\\n") == (1, '\\')
+    assert escape(b"040") == (3, ' ')
+    assert escape(b"u{9}") == (4, '\t')
 }
 
-priv fn line_continuations_strs(unescaped: [u8], escaped: [u8]) -> Vec<(u64, u64, Vec<u8>)> {
-    ({
-        let o3_: Vec<(u64, u64, Vec<u8>)> = []
-        for b in line_continuation_strs(unescaped, escaped, 10) {
-            let x2_ = (b.child.begin, b.child.end, rs.opt.unwrap(b.value.clone()))
-            o3_.push(x2_)
-        }
-        o3_
-    })
+/// [line_continuation_strs] for a string at byte 10.
+priv fn continued(unescaped: [u8], escaped: [u8]) -> Vec<(u64, u64, Vec<u8>)> {
+    [(piece.child.begin, piece.child.end, piece.value.clone() ?? []) for piece in line_continuation_strs(unescaped, escaped, 10)]
 }
