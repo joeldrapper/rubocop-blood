@@ -1,0 +1,121 @@
+/// Where `Layout/LineLength` splits a string literal (`SplitStrings`).
+namespace rn.cops.layout_line_length.strings
+
+/// `ESCAPE_SEQUENCE_TAIL`: an escape at the end that may lack its rest.
+const ESCAPE_TAIL: str = "(?<!\\\\)(?:\\\\\\\\)*(\\\\(?:(?:[MC]-|c)\\\\)*(?:u\\{[\\da-f\\x20]*|u[\\da-f]{0,4}|x[\\da-f]{0,2}|[0-7]{0,3}|[MC]-?|c)?)\\z"
+const IGNORE_CASE: i64 = 1
+
+/// The source of a Parser `str`, on one line. Offsets are in its characters.
+@derive(Copy)
+pub struct Literal {
+    pub text: [u32]
+    pub column: u64
+    /// Where the content starts and ends: inside the quotes, if it has them.
+    pub content: u64
+    pub content_end: u64
+    /// `starts_after_quote?`.
+    pub after_quote: bool
+}
+
+/// A literal with quotes of its own and its first break.
+pub struct Split {
+    pub text: Vec<u32>
+    pub at: u64
+}
+
+/// The breaks after the first: `string_break_ranges` looks at what is left as
+/// a new literal in the same quotes, at column 0.
+pub fn Split.others(split: Split, quote: u8, max: i64) -> Vec<u64> needs { rx.Cache } {
+    let text = split.text.clone()
+    let at = split.at
+    let breaks: Vec<u64> = []
+    loop {
+        // The opening quote takes the place of the character before the break.
+        let start = at - 1
+        text[start] = quote.to_u32()
+        let size = text.len() - start
+        let rest = Literal { text: text[start..], column: 0, content: 1, content_end: size - 1, after_quote: true }
+        let .Some(next) = break_position(rest, max) else { break }
+        at = start + next
+        breaks.push(at)
+    }
+    move breaks
+}
+
+/// `breakable_string_position`: the character to break before.
+pub fn break_position(literal: Literal, max: i64) -> Option<u64> needs { rx.Cache } {
+    if (literal.column + literal.text.len()).to_i64() < max { return .None }
+    let at = break_at_word(literal, max)?
+    // `blank_left_part?`
+    if literal.after_quote && at > literal.content && is_blank(literal.text[literal.content..at]) { at = break_at_limit(literal, max)? }
+    // `leaves_two_parts?`
+    if at <= literal.content || at >= literal.content_end || is_blank(literal.text[at..literal.content_end]) { return .None }
+    .Some(at)
+}
+
+/// `breakable_string_range`: after the last space that leaves room for the
+/// quote and ` \`, or at the limit, but never inside an escape.
+priv fn break_at_word(literal: Literal, max: i64) -> Option<u64> needs { rx.Cache } {
+    // `largest_possible_string`
+    let room = std.num.max(max - 3 - literal.column.to_i64(), 0).to_u64()
+    let fitting = literal.text[..std.num.min(room, literal.text.len())]
+    if breakable_space(literal, fitting.len()) is .Some(space) {
+        // A space can separate the code points of a `\u{...}`.
+        return .Some(escape_sequence_start(fitting[..std.num.min(space + 1, fitting.len())]) ?? space + 1)
+    }
+    if escape_sequence_start(fitting) is .Some(escape) { return .Some(escape) }
+    break_at_limit(literal, max)
+}
+
+/// `breakable_space_position` in the first `size` characters.
+priv fn breakable_space(literal: Literal, size: u64) -> Option<u64> {
+    let space = space_before_word(literal.text, size.to_i64() - 1)?
+    if space + 1 < literal.content_end { return .Some(space) }
+    space_before_word(literal.text, literal.content_end.to_i64() - 2)
+}
+
+/// `node.source.rindex(/\s(?=\S)/, last)`.
+priv fn space_before_word(text: [u32], last: i64) -> Option<u64> {
+    if last < 0 || text.is_empty() { return .None }
+    let at = std.num.min(last.to_u64() + 1, text.len())
+    while at > 0 {
+        at -= 1
+        if at + 1 < text.len() && is_space(text[at]) && !is_space(text[at + 1]) { return .Some(at) }
+    }
+    .None
+}
+
+/// `breakable_string_range_at_limit`.
+priv fn break_at_limit(literal: Literal, max: i64) -> Option<u64> needs { rx.Cache } {
+    let size = literal.text.len().to_i64()
+    let adjustment = max - (literal.column.to_i64() + size) - 3
+    if adjustment.abs() > size { return .None }
+    let cut = before_whitespace_run(literal.text, (size + adjustment).to_u64())
+    .Some(escape_sequence_start(literal.text[..std.num.min(cut, literal.text.len())]) ?? cut)
+}
+
+/// `size_before_whitespace_run`. (RuboCop leaves out the last character before
+/// the run too.)
+priv fn before_whitespace_run(text: [u32], size: u64) -> u64 {
+    if size == 0 || size >= text.len() || !is_space(text[size]) { return size }
+    let at = size
+    while at > 0 {
+        at -= 1
+        if !is_space(text[at]) { return at }
+    }
+    size
+}
+
+/// Where an escape at the end of `text` starts that a break would cut short.
+pub fn escape_sequence_start(text: [u32]) -> Option<u64> needs { rx.Cache } {
+    let string = ""
+    for c in text { string.push_scalar(c) }
+    let (start, _) = rx.ruby(ESCAPE_TAIL, IGNORE_CASE).captures(string)?.pos(1)?
+    .Some(string[..start].char_count())
+}
+
+/// Ruby's `\s`.
+priv fn is_space(c: u32) -> bool { c < 0x80 && rn.cops.util.is_space(c.to_u8()) }
+
+/// `text.strip.empty?`.
+priv fn is_blank(text: [u32]) -> bool { std.slice.all(text, { c => c == 0 || is_space(c) }) }
