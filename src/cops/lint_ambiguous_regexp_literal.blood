@@ -17,7 +17,7 @@ pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.
     .Ok(.LintAmbiguousRegexpLiteral(Box.new(Configured {
         version: if whitequark { .Some(.CRuby4_0) } else { prism_version(target) },
         numbered_commands: whitequark && target < 3.2,
-        legacy_static_regexp: whitequark && target < 3.3,
+        rules: rn.cops.util.ParserRules.from_config(config),
     })))
 }
 
@@ -37,8 +37,7 @@ pub struct Configured {
     /// The Parser gem below 3.2 lexes a numbered parameter as a method name, so
     /// `_1 /x/i` is a command with a regexp, where Prism sees a division.
     numbered_commands: bool
-    /// The Parser gem below 3.3 counts `/#{"a"}/` as a static regexp.
-    legacy_static_regexp: bool
+    rules: rn.cops.util.ParserRules
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
@@ -89,9 +88,9 @@ priv fn Configured.diagnostics(cop: Configured, file: rn.cops.FileContext) -> Ve
     if !cop.numbered_commands { return move diagnostics }
     for id in nodes.ids_of(.CallNode) {
         let .Some(diagnostic) = numbered_command(nodes.node(id), source) else { continue }
-        let at = diagnostics.find_index({ known => known.slash > diagnostic.slash }) ?? diagnostics.len()
-        diagnostics.insert(at, diagnostic) catch { _ => {} }
+        diagnostics.push(diagnostic)
     }
+    diagnostics.sort_by_key({ diagnostic => diagnostic.slash })
     move diagnostics
 }
 
@@ -264,7 +263,7 @@ priv fn is_begin(node: prism.Node, enclosing: [prism.Node]) -> bool {
 /// The `send` of a call, unless the regexp is in its block, and the `block`.
 priv fn Configured.push_call(cop: Configured, mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
     let .Some(call) = node.as_call_node() else { return }
-    if cop.is_match_with_lvasgn(call) { return ancestors.push(other(node)) }
+    if cop.rules.is_match_with_lvasgn(call) { return ancestors.push(other(node)) }
     if child.kind() != .BlockNode {
         let (begin, end) = rn.shapes.send_range(call)
         let selector: Result<u64, Failure> = match call.message_loc() {
@@ -280,12 +279,6 @@ priv fn Configured.push_call(cop: Configured, mut ancestors: Vec<Ancestor>, node
 priv fn takes_regexp(arguments: Option<prism.ArgumentsNode>) -> bool { arguments is .Some(list) && list.arguments().first() is .Some(first) && is_regexp(first) }
 
 priv fn is_regexp(node: prism.Node) -> bool { node.kind() == .RegularExpressionNode || node.kind() == .InterpolatedRegularExpressionNode }
-
-/// `Builder#match_op`: an infix `=~` after a static regexp.
-priv fn Configured.is_match_with_lvasgn(cop: Configured, call: prism.CallNode) -> bool {
-    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return false }
-    call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.legacy_static_regexp)
-}
 
 priv fn push_super(mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
     let .Some(call) = node.as_super_node() else { return }
@@ -316,45 +309,17 @@ priv fn push_yield(mut ancestors: Vec<Ancestor>, node: prism.Node) {
 
 /// The `send` that `a.b ||= c` or `a[b] ||= c` reads, if the regexp is in it.
 priv fn write_target(node: prism.Node, child: prism.Node) -> Option<Ancestor> {
-    match node.kind() {
-        .IndexOperatorWriteNode => {
-            let write = node.as_index_operator_write_node()?
-            target(node, child, write.receiver(), write.arguments(), write.closing_loc().end())
-        }
-        .IndexOrWriteNode => {
-            let write = node.as_index_or_write_node()?
-            target(node, child, write.receiver(), write.arguments(), write.closing_loc().end())
-        }
-        .IndexAndWriteNode => {
-            let write = node.as_index_and_write_node()?
-            target(node, child, write.receiver(), write.arguments(), write.closing_loc().end())
-        }
-        .CallOperatorWriteNode => {
-            let write = node.as_call_operator_write_node()?
-            target(node, child, write.receiver(), .None, write.message_loc()?.end())
-        }
-        .CallOrWriteNode => {
-            let write = node.as_call_or_write_node()?
-            target(node, child, write.receiver(), .None, write.message_loc()?.end())
-        }
-        _ => {
-            let write = node.as_call_and_write_node()?
-            target(node, child, write.receiver(), .None, write.message_loc()?.end())
-        }
-    }
-}
-
-priv fn target(node: prism.Node, child: prism.Node, move receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, end: u64) -> Option<Ancestor> {
-    let is_in_receiver = receiver is .Some(receiver) && is_same_range(receiver, child)
-    let is_only_argument = arguments is .Some(arguments) && is_same_range(arguments.as_node(), child)
+    let target = rn.cops.util.attribute_target.attribute_target(node)?
+    let is_in_receiver = target.receiver is .Some(receiver) && is_same_range(receiver, child)
+    let is_only_argument = target.arguments is .Some(arguments) && is_same_range(arguments.as_node(), child)
     if !is_in_receiver && !is_only_argument { return .None }
     .Some(Ancestor {
         role: .Call,
         begin: node.location().start(),
-        end,
-        receiver,
-        takes_regexp: takes_regexp(arguments),
-        parentheses: if arguments.is_none() { .Empty } else { .After(.Ok(end)) },
+        end: target.end,
+        receiver: target.receiver,
+        takes_regexp: takes_regexp(target.arguments),
+        parentheses: if target.arguments.is_none() { .Empty } else { .After(.Ok(target.end)) },
     })
 }
 

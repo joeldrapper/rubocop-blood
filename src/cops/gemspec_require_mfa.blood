@@ -23,7 +23,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
     let specifications = [id for (id, call) in nodes.calls() if rn.cops.gemspec_attribute_assignment.gemspec_help.gem_specification_call(call).is_some()]
     if specifications.is_empty() { return [] }
 
-    let writes = metadata_writes(nodes, file.source.raw)
+    let writes = metadata_writes(nodes)
     let offenses: Vec<rn.offense.Offense> = []
     // Any block around a gemspec is checked, and one place is only reported once.
     let reported: Set<(u64, u64)> = Set.new()
@@ -33,7 +33,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
         let inner = [write for write in writes if nodes.contains(id, write.id)]
         let metadata = first_value(inner)
         let mfa: Option<MfaValue> = match metadata {
-            .Some(metadata) => mfa_value(nodes, metadata, file.source.raw)
+            .Some(metadata) => mfa_value(nodes, metadata)
             .None => .None
         }
         if mfa is .Some(mfa) {
@@ -68,29 +68,10 @@ struct Block {
     closing: prism.Location
 }
 
-/// The `block` that Parser has for a call or lambda, unless it is a `numblock` or
-/// `itblock`.
 priv fn Configured.block(cop: Configured, node: prism.Node) -> Option<Block> {
-    let begin = node.location().start()
-    if node.as_lambda_node() is .Some(lambda) {
-        let is_plain = match lambda.parameters() {
-            .Some(parameters) if parameters.kind() == .NumberedParametersNode => !cop.options.numbered_parameters
-            .Some(parameters) if parameters.kind() == .ItParametersNode => !cop.options.it_parameter
-            _ => true
-        }
-        return if is_plain { .Some(Block { begin, end: node.location().end(), closing: lambda.closing_loc() }) } else { .None }
-    }
-    let block = match node.kind() {
-        .CallNode => rn.shapes.literal_block(node.as_call_node()?)?
-        .SuperNode => node.as_super_node()?.block()?.as_block_node()?
-        _ => node.as_forwarding_super_node()?.block()?
-    }
-    let is_plain = match rn.shapes.block_kind(block) {
-        .Block => true
-        .Numblock => !cop.options.numbered_parameters
-        .Itblock => !cop.options.it_parameter
-    }
-    if is_plain { .Some(Block { begin, end: block.location().end(), closing: block.closing_loc() }) } else { .None }
+    if !rn.cops.util.blocks.is_plain_block(node, cop.options.numbered_parameters, cop.options.it_parameter) { return .None }
+    let (_, closing) = rn.cops.util.blocks.delimiters_of(node)?
+    .Some(Block { begin: node.location().start(), end: closing.end(), closing })
 }
 
 /// `metadata = value` or `metadata[key] = value` on any receiver.
@@ -105,36 +86,36 @@ struct MetadataWrite {
     end: u64
 }
 
-priv fn metadata_writes(nodes: rn.cops.nodes.NodeIndex, source: [u8]) -> Vec<MetadataWrite> {
+priv fn metadata_writes(nodes: rn.cops.nodes.NodeIndex) -> Vec<MetadataWrite> {
     let writes: Vec<MetadataWrite> = []
-    for id in nodes.ids_of_any([.CallNode, .IndexTargetNode]) { if metadata_write(nodes.node(id), source) is .Some(write) { writes.push(write) } }
+    for id in nodes.ids_of_any([.CallNode, .IndexTargetNode]) { if metadata_write(nodes.node(id)) is .Some(write) { writes.push(write) } }
     move writes
 }
 
-priv fn metadata_write(node: prism.Node, source: [u8]) -> Option<MetadataWrite> {
+priv fn metadata_write(node: prism.Node) -> Option<MetadataWrite> {
     if node.as_index_target_node() is .Some(target) {
         let block: Option<prism.Node> = match target.block() {
             .Some(block) => .Some(block.as_node())
             .None => .None
         }
-        return indexed_write(node, target.receiver(), rn.cops.util.parser_eq.parser_args(target.arguments(), block), node.location().end(), source)
+        return indexed_write(node, target.receiver(), rn.cops.util.parser_eq.parser_args(target.arguments(), block), node.location().end())
     }
     let call = node.as_call_node()?
     let name = call.name().as_slice()
     if name != b"metadata=" && name != b"[]=" || call.is_safe_navigation() { return .None }
     let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
     let (begin, end) = rn.shapes.send_range(call)
-    if name == b"[]=" { return indexed_write(node, call.receiver()?, arguments, end, source) }
+    if name == b"[]=" { return indexed_write(node, call.receiver()?, arguments, end) }
     if arguments.len() != 1 { return .None }
     .Some(MetadataWrite { id: node.index(), value: .Some(arguments[0]), is_assignment: true, begin, end })
 }
 
 /// `(send (send _ :metadata) :[]= key value)`
-priv fn indexed_write(node: prism.Node, receiver: prism.Node, move arguments: Vec<prism.Node>, end: u64, source: [u8]) -> Option<MetadataWrite> {
+priv fn indexed_write(node: prism.Node, receiver: prism.Node, move arguments: Vec<prism.Node>, end: u64) -> Option<MetadataWrite> {
     if arguments.len() != 2 || !is_metadata(receiver) { return .None }
     let key = arguments[0]
-    let is_assignment = rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(key) || is_sym(key, source)
-    let value: Option<prism.Node> = if is_mfa_key(key, source) { .Some(arguments[1]) } else { .None }
+    let is_assignment = rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(key) || is_sym(key)
+    let value: Option<prism.Node> = if is_mfa_key(key) { .Some(arguments[1]) } else { .None }
     if !is_assignment && value.is_none() { return .None }
     .Some(MetadataWrite { id: node.index(), value, is_assignment, begin: node.location().start(), end })
 }
@@ -145,8 +126,8 @@ priv fn is_metadata(node: prism.Node) -> bool {
     call.name().as_slice() == b"metadata" && !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none()
 }
 
-priv fn is_mfa_key(node: prism.Node, source: [u8]) -> bool {
-    is_str(node, KEY) || node.as_symbol_node() is .Some(symbol) && symbol.unescaped() == KEY && is_sym(node, source)
+priv fn is_mfa_key(node: prism.Node) -> bool {
+    is_str(node, KEY) || node.as_symbol_node() is .Some(symbol) && symbol.unescaped() == KEY && is_sym(node)
 }
 
 /// `(str value)`
@@ -154,18 +135,8 @@ priv fn is_str(node: prism.Node, value: [u8]) -> bool {
     node.as_string_node() is .Some(string) && string.unescaped() == value && rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node)
 }
 
-/// Whether Parser has a `sym` for the node, not a `dsym`, as it does for one over
-/// several lines or `:""`.
-priv fn is_sym(node: prism.Node, source: [u8]) -> bool {
-    let .Some(symbol) = node.as_symbol_node() else { return false }
-    let .Some(opening) = symbol.opening_loc() else { return true }
-    let opening = opening.as_slice()
-    if opening == b":" { return true }
-    if symbol.unescaped().is_empty() { return false }
-    let has_escapes = opening != b":'" && opening != b"'" && !opening.starts_with(b"%s")
-    let content = symbol.content_loc()
-    rn.cops.style_percent_literal_delimiters.percent_literal.line_chunks(source, content.start(), content.end(), has_escapes).len() == 1
-}
+/// `(sym _)`
+priv fn is_sym(node: prism.Node) -> bool { node.as_symbol_node() is .Some(symbol) && !rn.cops.util.parser_literal.is_dsym(symbol) }
 
 /// `metadata(node)`
 priv fn first_value(writes: [MetadataWrite]) -> Option<prism.Node> {
@@ -183,12 +154,12 @@ struct MfaValue {
 
 /// `mfa_value`: the metadata itself if it is a `str`, or else the value of the
 /// first pair in it that has the key.
-priv fn mfa_value(nodes: rn.cops.nodes.NodeIndex, metadata: prism.Node, source: [u8]) -> Option<MfaValue> {
+priv fn mfa_value(nodes: rn.cops.nodes.NodeIndex, metadata: prism.Node) -> Option<MfaValue> {
     if rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(metadata) { return .Some(value_of(metadata, metadata.location())) }
     for id in metadata.index()..metadata.end() {
         let .Some(pair) = nodes.node(id).as_assoc_node() else { continue }
         let (key, value) = (pair.key(), pair.value())
-        if !is_mfa_key(key, source) { continue }
+        if !is_mfa_key(key) { continue }
         if value.kind() != .ImplicitNode { return .Some(value_of(value, value.location())) }
         // `in {rubygems_mfa_required:}` has a `match_var`, not a `pair`.
         if nodes.parent_node(id) is .Some(parent) && parent.kind() == .HashPatternNode { continue }

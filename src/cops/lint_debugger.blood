@@ -19,7 +19,7 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
         last_names,
         libraries: set_of(strings(options, "DebuggerRequires")?),
         whitequark: config.parser_engine() == "parser_whitequark",
-        legacy_static_regexp: config.target_ruby_version() < 3.3,
+        rules: rn.cops.util.ParserRules.from_config(config),
     })))
 }
 
@@ -32,8 +32,7 @@ pub struct Configured {
     libraries: Set<str>
     /// The Parser gem folds the sign of `- 1` into the literal.
     whitequark: bool
-    /// Below Ruby 3.3, `/#{"a"}/` is a static regexp.
-    legacy_static_regexp: bool
+    rules: rn.cops.util.ParserRules
 }
 
 /// The strings in an array, or in the values of a hash and the arrays in them.
@@ -101,52 +100,23 @@ priv fn Configured.send(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: p
             let operator = node.as_lambda_node()?.operator_loc()
             .Some(Send { name: b"lambda", receiver: .None, arguments: [], begin: operator.start(), end: operator.end() })
         }
-        .CallTargetNode => {
-            let target = node.as_call_target_node()?
-            if target.is_safe_navigation() { return .None }
-            .Some(Send { name: target.name().as_slice(), receiver: .Some(target.receiver()), arguments: [], begin: node.location().start(), end: target.message_loc().end() })
-        }
-        .IndexOperatorWriteNode => {
-            let write = node.as_index_operator_write_node()?
-            if write.is_safe_navigation() { return .None }
-            .Some(index_send(node, write.receiver(), write.arguments(), write.block(), write.closing_loc().end()))
-        }
-        .IndexOrWriteNode => {
-            let write = node.as_index_or_write_node()?
-            if write.is_safe_navigation() { return .None }
-            .Some(index_send(node, write.receiver(), write.arguments(), write.block(), write.closing_loc().end()))
-        }
-        .IndexAndWriteNode => {
-            let write = node.as_index_and_write_node()?
-            if write.is_safe_navigation() { return .None }
-            .Some(index_send(node, write.receiver(), write.arguments(), write.block(), write.closing_loc().end()))
-        }
-        .IndexTargetNode => {
-            let target = node.as_index_target_node()?
-            .Some(index_send(node, .Some(target.receiver()), target.arguments(), target.block(), target.closing_loc().end()))
-        }
         _ => {
-            let write = rn.cops.util.attribute_write.of(node)?
-            .Some(Send { name: write.name, receiver: .Some(write.receiver), arguments: [], begin: node.location().start(), end: write.selector.end() })
+            let target = rn.cops.util.attribute_target.attribute_target(node)?
+            if target.safe_navigation { return .None }
+            let pass: Option<prism.Node> = .None
+            if target.block is .Some(block) { pass = .Some(block.as_node()) }
+            .Some(Send { name: target.name, receiver: target.receiver, arguments: rn.cops.util.parser_eq.parser_args(target.arguments, pass), begin: node.location().start(), end: target.end })
         }
     }
 }
 
 priv fn Configured.call_send(cop: Configured, nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> Option<Send> {
-    if call.is_safe_navigation() || cop.is_match_with_lvasgn(call) { return .None }
+    if call.is_safe_navigation() || cop.rules.is_match_with_lvasgn(call) { return .None }
     if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return .None }
     let (begin, end) = rn.shapes.send_range(call)
     // The node of `{ pry: }` has the colon too.
     if nodes.parent_node(call.as_node().index()) is .Some(parent) && parent.kind() == .ImplicitNode && call.message_loc() is .Some(selector) { end = selector.end() }
     .Some(Send { name: call.name().as_slice(), receiver: call.receiver(), arguments: rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()), begin, end })
-}
-
-priv fn index_send(node: prism.Node, move receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, end: u64) -> Send {
-    let pass: Option<prism.Node> = match block {
-        .Some(block) => .Some(block.as_node())
-        .None => .None
-    }
-    Send { name: if node.kind() == .IndexTargetNode { b"[]=" } else { b"[]" }, receiver, arguments: rn.cops.util.parser_eq.parser_args(arguments, pass), begin: node.location().start(), end }
 }
 
 /// `debugger_method?`
@@ -219,10 +189,8 @@ priv fn Configured.is_assumed_usage_context(cop: Configured, nodes: rn.cops.node
 priv fn is_block(node: prism.Node) -> bool {
     match node.kind() {
         .BlockNode | .LambdaNode => true
-        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some()
-        .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode
         .BeginNode => node.as_begin_node() is .Some(begin_node) && begin_node.begin_keyword_loc().is_some()
-        _ => false
+        _ => rn.cops.util.blocks.block_of(node).is_some()
     }
 }
 
@@ -230,11 +198,10 @@ priv fn is_block(node: prism.Node) -> bool {
 /// Parser has for `node`.
 priv fn Configured.has_operand(cop: Configured, node: prism.Node, child: prism.Node) -> bool {
     match node.kind() {
-        .CallNode => child.kind() != .BlockNode && node.as_call_node() is .Some(call) && !cop.is_match_with_lvasgn(call)
+        .CallNode => child.kind() != .BlockNode && node.as_call_node() is .Some(call) && !cop.rules.is_match_with_lvasgn(call)
         .CallTargetNode | .IndexTargetNode => true
         // The assigned value comes last.
-        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => child.end() != node.end()
-        _ => false
+        _ => rn.cops.util.assignment.updates_call(node.kind()) && child.end() != node.end()
     }
 }
 
@@ -248,11 +215,4 @@ priv fn Configured.is_assumed_argument(cop: Configured, nodes: rn.cops.nodes.Nod
         .RescueNode => parent.as_rescue_node() is .Some(clause) && clause.exceptions().any { exception => exception.index() == node.index() }
         _ => cop.has_operand(parent, node)
     }
-}
-
-/// Whether Parser has a `match_with_lvasgn` for the call: a static regexp before
-/// an infix `=~`.
-priv fn Configured.is_match_with_lvasgn(cop: Configured, call: prism.CallNode) -> bool {
-    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() || call.block().is_some() || call.arguments().is_none() { return false }
-    call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.legacy_static_regexp)
 }

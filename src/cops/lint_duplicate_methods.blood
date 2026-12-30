@@ -40,7 +40,7 @@ pub struct Configured {
     has_itblocks: bool
 }
 
-pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
     let nodes = file.nodes()
     let known = Known { first: Map.new(), in_rescue: Set.new(), in_ensure: Set.new(), offenses: [] }
     let scope = cop.scope(nodes, 0, file.source)
@@ -71,7 +71,7 @@ struct Definition {
     end: u64
 }
 
-priv fn Configured.definition(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Definition> needs { std.sys.Env } {
+priv fn Configured.definition(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Definition> needs { prism.C } {
     if node.as_call_node() is .Some(call) {
         if call.receiver().is_some() || call.is_safe_navigation() { return .None }
         let method = call.name().as_slice()
@@ -99,37 +99,25 @@ priv fn text(bytes: [u8], source: rn.source.SourceFile) -> str {
 
 /// The name in an `alias`. The Parser gem keeps a bare `~@` or `!@` as written,
 /// where Prism names it `~` or `!`.
-priv fn Configured.alias_name(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<str> {
+priv fn Configured.alias_name(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
     if cop.whitequark && node.as_symbol_node() is .Some(name) && name.opening_loc().is_none() { return .Some(text(name.content_loc().as_slice(), source)) }
     symbol_value(node, source)
 }
 
 /// The value of a Parser `sym`.
-priv fn symbol_value(node: prism.Node, source: rn.source.SourceFile) -> Option<str> {
+priv fn symbol_value(node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
     let symbol = node.as_symbol_node()?
-    .Some(rn.rstring.spell(literal_value(source, symbol.unescaped(), symbol.content_loc().as_slice())))
-}
-
-/// The bytes that a `str` or `sym` has in Parser, given Prism's value and the
-/// source text. Parser lexes a transcoded source as UTF-8, so what is written as
-/// itself is transcoded, while the bytes that an escape makes stay.
-pub fn literal_value(source: rn.source.SourceFile, unescaped: [u8], content: [u8]) -> Vec<u8> {
-    if !source.encoding().transcodes() || std.bytes.is_ascii(unescaped) { return unescaped.to_vec() }
-    if content == unescaped { return std.bytes.of_str(source.decode_bytes(content)) }
-    if rn.cops.lint_symbol_conversion.segment_value(source, content, unescaped) is .Some(value) { return move value }
-    std.bytes.of_str(std.text.from_utf8_lossy(unescaped))
+    .Some(rn.rstring.spell(rn.cops.util.parser_literal.literal_value(node, symbol.unescaped(), source)))
 }
 
 /// `({sym str} $_)`
-priv fn literal_name(node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { std.sys.Env } {
+priv fn literal_name(node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
     let .Some(string) = node.as_string_node() else { return symbol_value(node, source) }
-    let content = string.content_loc().as_slice()
-    // A string of several lines is a `dstr`.
-    if std.bytes.rfind_byte(content, '\n').is_some() && !rn.cops.util.parser_eq.parser_sexp(source.raw, node)[..].starts_with("(str") { return .None }
-    .Some(rn.rstring.spell(literal_value(source, string.unescaped(), content)))
+    if rn.cops.util.parser_literal.is_dstr(string) { return .None }
+    .Some(rn.rstring.spell(rn.cops.util.parser_literal.literal_value(node, string.unescaped(), source)))
 }
 
-priv fn literal_names(nodes: [prism.Node], source: rn.source.SourceFile) -> Option<Vec<str>> needs { std.sys.Env } {
+priv fn literal_names(nodes: [prism.Node], source: rn.source.SourceFile) -> Option<Vec<str>> needs { prism.C } {
     let names: Vec<str> = []
     for node in nodes { names.push(literal_name(node, source)?) }
     .Some(move names)
@@ -149,7 +137,7 @@ priv fn Configured.is_delegating(cop: Configured, method: [u8]) -> bool {
 }
 
 /// The names of the methods that a macro with these arguments defines.
-priv fn Configured.macro_names(cop: Configured, method: [u8], arguments: [prism.Node], source: rn.source.SourceFile) -> Vec<str> needs { std.sys.Env } {
+priv fn Configured.macro_names(cop: Configured, method: [u8], arguments: [prism.Node], source: rn.source.SourceFile) -> Vec<str> needs { prism.C } {
     let count = arguments.len()
     if count == 0 { return [] }
     if is_accessor(method) { return accessor_names(method, arguments, source) }
@@ -162,7 +150,7 @@ priv fn Configured.macro_names(cop: Configured, method: [u8], arguments: [prism.
     []
 }
 
-priv fn accessor_names(method: [u8], arguments: [prism.Node], source: rn.source.SourceFile) -> Vec<str> {
+priv fn accessor_names(method: [u8], arguments: [prism.Node], source: rn.source.SourceFile) -> Vec<str> needs { prism.C } {
     // `attr :name, true` defines a writer too.
     let is_attr = method == b"attr"
     let is_writable = if is_attr { arguments.len() == 2 && arguments[1].kind() == .TrueNode } else { method != b"attr_reader" }
@@ -177,7 +165,7 @@ priv fn accessor_names(method: [u8], arguments: [prism.Node], source: rn.source.
 
 /// `delegate_args`, `(send nil? _ ({sym str} $_)+ (hash <(pair (sym :to) {sym str}) ...>))`,
 /// with the prefix.
-priv fn delegated_names(arguments: [prism.Node], source: rn.source.SourceFile) -> Option<Vec<str>> needs { std.sys.Env } {
+priv fn delegated_names(arguments: [prism.Node], source: rn.source.SourceFile) -> Option<Vec<str>> needs { prism.C } {
     let last = arguments.len() - 1
     if last == 0 { return .None }
     let options = rn.cops.bundler_gem_comment.gem_declaration.hash_elements(arguments[last])?
@@ -190,13 +178,13 @@ priv fn delegated_names(arguments: [prism.Node], source: rn.source.SourceFile) -
 }
 
 /// `delegate_prefix`
-priv fn delegate_prefix(options: prism.NodeList, source: rn.source.SourceFile) -> Option<str> needs { std.sys.Env } {
+priv fn delegate_prefix(options: prism.NodeList, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
     let prefixes = option_values(options, "prefix", source)
     if prefixes.is_empty() { return .None }
     if prefixes[0].kind() == .TrueNode { literal_name(option_values(options, "to", source)[0], source) } else { literal_name(prefixes[0], source) }
 }
 
-priv fn option_values(options: prism.NodeList, key: str, source: rn.source.SourceFile) -> Vec<prism.Node> {
+priv fn option_values(options: prism.NodeList, key: str, source: rn.source.SourceFile) -> Vec<prism.Node> needs { prism.C } {
     let values: Vec<prism.Node> = []
     for option in options.iter() { if option.as_assoc_node() is .Some(pair) && symbol_value(pair.key(), source) is .Some(name) && name == key { values.push(pair.value()) } }
     move values
@@ -402,34 +390,7 @@ priv fn Configured.is_new_module(cop: Configured, value: prism.Node) -> bool {
     rn.shapes.literal_block(call).is_none() || cop.is_plain_block(value)
 }
 
-/// Whether the node is, or has, a Parser `block`, rather than a `numblock` or
-/// `itblock`.
-priv fn Configured.is_plain_block(cop: Configured, node: prism.Node) -> bool {
-    match node.kind() {
-        .CallNode => node.as_call_node() is .Some(call) && call.block() is .Some(block) && cop.is_plain(block.as_block_node())
-        .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && cop.is_plain(block.as_block_node())
-        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && cop.is_plain(call.block())
-        .LambdaNode => {
-            let .Some(lambda) = node.as_lambda_node() else { return false }
-            let .Some(parameters) = lambda.parameters() else { return true }
-            match parameters.kind() {
-                .NumberedParametersNode => !cop.has_numblocks
-                .ItParametersNode => !cop.has_itblocks
-                _ => true
-            }
-        }
-        _ => false
-    }
-}
-
-priv fn Configured.is_plain(cop: Configured, block: Option<prism.BlockNode>) -> bool {
-    let .Some(block) = block else { return false }
-    match rn.shapes.block_kind(block) {
-        .Block => true
-        .Numblock => !cop.has_numblocks
-        .Itblock => !cop.has_itblocks
-    }
-}
+priv fn Configured.is_plain_block(cop: Configured, node: prism.Node) -> bool { rn.cops.util.blocks.is_plain_block(node, cop.has_numblocks, cop.has_itblocks) }
 
 /// `(block (send (const _ {:Class :Module}) :new ...) ...)`
 priv fn Configured.is_new_module_block(cop: Configured, node: prism.Node) -> bool { cop.new_block_class(node) is .Some(name) && (name == b"Class" || name == b"Module") }
@@ -556,7 +517,7 @@ priv fn Configured.receiver_owner(cop: Configured, scope: Scope, receiver: prism
     if cop.lookup_constant(scope.ancestors, constant.name, file.source) is .Some(name) { return .Some(owner("${name}.")) }
     // Upstream gets no name but the `defs` itself, and so its `to_s`.
     let parser = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: 0 }
-    .Some(owner("${rn.cops.lint_duplicate_methods.sexp.to_s(method, parser, file.source, cop.whitequark)}."))
+    .Some(owner("${rn.cops.util.node_to_s.to_s(method, parser, file.source)}."))
 }
 
 /// `def (Foo).x` is a `defs` on `Foo`.
@@ -621,6 +582,7 @@ priv fn Known.add(mut known: Known, scope: Scope, owner: Owner, definition: Defi
     }
 }
 
+@derive(Copy)
 enum Clause {
     Rescue
     Ensure
