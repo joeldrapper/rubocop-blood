@@ -1,0 +1,58 @@
+namespace rn.cops.performance.redundant_match
+
+pub const COP_NAME: str = "Performance/RedundantMatch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceRedundantMatch), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceRedundantMatch(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"match"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() || rn.cops.performance.common.block_parent(file, call) { return .None }
+    let receiver = call.receiver()?
+    let arg = rn.cops.util.arguments.only(call)?
+    let regex = rn.cops.performance.common.regexp(receiver) || rn.cops.performance.common.regexp(arg)
+    if !regex && rn.cops.performance.common.string(receiver).is_none() && rn.cops.performance.common.string(arg).is_none() { return .None }
+    let path = rn.cops.util.parser_parent.path_to(file.nodes(), call.as_node().index())
+    let i = path.len() - 1
+    if rn.cops.util.parser_parent.value_used(path, i) {
+        let (_, kind) = rn.cops.util.parser_parent.parser_parent(path, i)?
+        match kind {
+            .If { cond } | .Case { cond } | .While { cond, .. } => if !cond { return .None }
+            _ => return .None
+        }
+    }
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = "Use `=~` in places where the `MatchData` returned by `#match` will not be used."
+    if !regex { return .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end)) }
+    let source = rn.cops.performance.common.text(file, arg)
+    let rhs = if wrap(arg) { "(${source})" } else { source.clone() }
+    .Some(rn.cops.performance.common.replace(file, COP_NAME, move message, begin, end, "${rn.cops.performance.common.text(file, receiver)} =~ ${rhs}"))
+}
+
+priv fn wrap(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(branch) { return branch.if_keyword_loc().is_none() }
+    if node.kind() == .AndNode || node.kind() == .OrNode || node.kind() == .RangeNode { return true }
+    if node.as_yield_node() is .Some(y) { return y.arguments().is_some() && y.lparen_loc().is_none() }
+    if node.as_super_node() is .Some(s) { return s.arguments().is_some() && s.lparen_loc().is_none() }
+    let .Some(call) = rn.shapes.unwrapped_call(node) else { return false }
+    if call.opening_loc().is_some() || !rn.shapes.has_parser_args(call) { return false }
+    match rn.cops.performance.common.method(call) {
+        "|" | "^" | "&" | "+" | "-" | "*" | "/" | "%" | "**" | ">" | ">=" | "<" | "<=" | "<<" | ">>" => false
+        _ => true
+    }
+}

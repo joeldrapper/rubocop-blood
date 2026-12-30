@@ -1,0 +1,46 @@
+namespace rn.cops.performance.big_decimal_with_numeric_argument
+
+pub const COP_NAME: str = "Performance/BigDecimalWithNumericArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceBigDecimalWithNumericArgument), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceBigDecimalWithNumericArgument(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"BigDecimal", b"to_d"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let to_d = call.name().as_slice() == b"to_d"
+    if !to_d && call.receiver().is_some() { return .None }
+    let arg = if to_d { call.receiver()? } else { rn.cops.util.arguments.first(call)? }
+    let loc = arg.location()
+    let (message, value) = if arg.kind() == .FloatNode {
+        let args = if to_d && rn.shapes.has_parser_args(call) { ", ${rn.cops.performance.common.arguments(file, call)}" } else { "" }
+        let quoted = "'${rn.cops.performance.common.text(file, arg)}'"
+        ("Convert float literal to string and pass it to `BigDecimal`.", if to_d { "BigDecimal(${quoted}${args})" } else { quoted.clone() })
+    } else {
+        let digits = rn.cops.performance.common.string(arg)?
+        if digits == "" || !std.bytes.of_str(digits).all({ byte => byte >= 48 && byte <= 57 }) { return .None }
+        ("Convert string literal to integer and pass it to `BigDecimal`.", if to_d { "${digits}.to_d" } else { digits.clone() })
+    }
+    if !to_d && arg.kind() == .FloatNode {
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        let _ = corrector.wrap(loc.start(), loc.end(), b"\x27", b"\x27")
+        return .Some(rn.cops.performance.common.offense(file, COP_NAME, move message, loc.start(), loc.end()).corrected_with(move corrector))
+    }
+    let (begin, end) = if to_d { rn.shapes.send_range(call) } else { (loc.start(), loc.end()) }
+    .Some(rn.cops.performance.common.offense(file, COP_NAME, move message, loc.start(), loc.end()).corrected_by([rn.offense.Edit.replace(begin, end, file.source.text_bytes(value))]))
+}

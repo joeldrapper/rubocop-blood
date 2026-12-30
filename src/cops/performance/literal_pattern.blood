@@ -1,0 +1,113 @@
+namespace rn.cops.performance.literal_pattern
+
+/// RuboCop::Util::LITERAL_REGEX, one ordinary or escaped character.
+priv const LITERAL: str = "[\\w\\s\\-,\"'!#%&<>=;:`~/]|\\\\[^AbBdDgGhHkpPRwWXsSzZ0-9]"
+
+pub fn deterministic(text: [u8]) -> bool needs { rx.Cache } { rx.ruby("\\A(?:${LITERAL})+\\Z", 0).is_match(text) }
+
+/// Read a single regexp string with no options.
+pub fn pattern(node: prism.Node) -> Option<str> {
+    let regex = node.as_regular_expression_node()?
+    if regex.closing_loc().as_slice().len() != 1 { return .None }
+    .Some(std.text.from_utf8_lossy(regex.unescaped()))
+}
+
+pub fn repeating(node: prism.Node) -> Option<str> needs { rx.Cache, prism.C } {
+    let text = pattern(node)?
+    if !rx.ruby("\\A(?:${LITERAL})\\+\\z", 0).is_match(std.bytes.of_str(text)) { return .None }
+    .Some(interpret(text[0..text.len() - 1].clone()))
+}
+
+@derive(Copy)
+pub enum Anchor { Start, End, Anywhere }
+
+priv fn literal(node: prism.Node, anchor: Anchor, safe: bool) -> Option<str> needs { rx.Cache, prism.C } {
+    let value = pattern(node)?
+    let begin: u64 = 0
+    let end = value.len()
+    match anchor {
+        .Start => {
+            if value.starts_with("\\A") { begin = 2 } else if !safe && value.starts_with("^") { begin = 1 } else { return .None }
+        }
+        .End => {
+            if value.ends_with("\\z") { end -= 2 } else if !safe && value.ends_with("$") { end -= 1 } else { return .None }
+        }
+        .Anywhere => {}
+    }
+    let text = value[begin..end].clone()
+    if !rx.ruby("\\A(?:${LITERAL})+\\z", 0).is_match(std.bytes.of_str(text)) { return .None }
+    .Some(interpret(text))
+}
+
+/// StringInterpreter interprets individual escapes in the pattern. Delegate
+/// hex and Unicode escapes to Prism without parsing any user expressions.
+pub fn interpret(text: str) -> str from {} needs { rx.Cache, prism.C } {
+    if !text.contains("\\") { return text.clone() }
+    let result = ""
+    let last: u64 = 0
+    for (begin, end) in rx.ruby("\\\\(?:x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{4}|[\\s\\S])", 0).find_iter(std.bytes.of_str(text)) {
+        result.push(text[last..begin])
+        let escape = text[begin + 1..end]
+        match escape {
+            "a" => result.push("\x07")
+            "e" => result.push("\x1b")
+            "f" => result.push("\x0c")
+            "n" => result.push("\n")
+            "r" => result.push("\r")
+            "t" => result.push("\t")
+            "v" => result.push("\x0b")
+            "\n" | "u" | "x" => {}
+            _ => if escape.starts_with("x") || escape.starts_with("u") {
+                let tree = prism.parse_latest(std.bytes.of_str("\"\\${escape}\""))
+                if tree.node().as_program_node() is .Some(program) && program.statements().body().first() is .Some(node) && rn.cops.performance.common.string(node) is .Some(value) { result.push(value) }
+            } else { result.push(escape) }
+        }
+        last = end
+    }
+    result.push(text[last..])
+    move result
+}
+
+pub fn quote(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    if text.contains("'") || text.contains("#{") || text.contains("#@") || text.contains("#$") || bytes.any({ b => b < 32 || b == 127 }) {
+        return std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(bytes, .Utf8, true))
+    }
+    "'${text.replace("\\", "\\\\").replace("\\\"", "\"")}'"
+}
+
+pub fn check(file: rn.cops.FileContext, name: str, call: prism.CallNode, anchor: Anchor, safe: bool) -> Option<rn.offense.Offense> needs { rx.Cache, prism.C } {
+    let receiver = call.receiver()?
+    let arg = rn.cops.util.arguments.only(call)?
+    let method = rn.cops.performance.common.method(call)
+    let (target, text) = if method != "===" && literal(arg, anchor, safe) is .Some(value) { (receiver, value.clone()) } else {
+        if call.is_safe_navigation() || method == "!~" { return .None }
+        (arg, literal(receiver, anchor, safe)?)
+    }
+    let bang = if !call.is_safe_navigation() && method == "!~" { "!" } else { "" }
+    let (preferred, message) = match anchor {
+        .Start => ("start_with?", "Use `String#start_with?` instead of a regex match anchored to the beginning of the string.")
+        .End => ("end_with?", "Use `String#end_with?` instead of a regex match anchored to the end of the string.")
+        .Anywhere => ("include?", "Use `${bang}String#include?` instead of a regex match with literal-only pattern.")
+    }
+    let dot = if call.call_operator_loc() is .Some(op) { std.text.from_utf8_lossy(op.as_slice()) } else { "." }
+    let replacement = "${bang}${rn.cops.performance.common.text(file, target)}${dot}${preferred}(${quote(text)})"
+    .Some(rn.cops.performance.common.replace_send(file, name, move message, call, replacement))
+}
+
+pub fn delete(file: rn.cops.FileContext, name: str, call: prism.CallNode, anchor: Anchor, safe: bool) -> Option<rn.offense.Offense> needs { rx.Cache, prism.C } {
+    if rn.cops.util.arguments.count(call) != 2 || rn.cops.performance.common.string(rn.cops.util.arguments.last(call)?)? != "" { return .None }
+    let text = literal(rn.cops.util.arguments.first(call)?, anchor, safe)?
+    substitute(file, name, call, if anchor is .Start { "delete_prefix" } else { "delete_suffix" }, text)
+}
+
+pub fn substitute(file: rn.cops.FileContext, name: str, call: prism.CallNode, method: str, text: str) -> Option<rn.offense.Offense> {
+    let selector = call.message_loc()?
+    let dot = std.text.from_utf8_lossy(call.call_operator_loc()?.as_slice())
+    let bad = rn.cops.performance.common.method(call)
+    let good = if bad.ends_with("!") { "${method}!" } else { method.clone() }
+    let value = "${rn.cops.performance.common.text(file, call.receiver()?)}${dot}${good}(${quote(text)})"
+    let (begin, end) = rn.shapes.send_range(call)
+    let edit = rn.offense.Edit.replace(begin, end, file.source.text_bytes(value))
+    .Some(rn.offense.Offense.new(name, "Use `${good}` instead of `${bad}`.", selector.start(), selector.end()).corrected_by([move edit]))
+}

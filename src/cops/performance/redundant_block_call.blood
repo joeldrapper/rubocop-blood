@@ -1,0 +1,57 @@
+namespace rn.cops.performance.redundant_block_call
+
+pub const COP_NAME: str = "Performance/RedundantBlockCall"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceRedundantBlockCall), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceRedundantBlockCall(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, node) in file.nodes().of(.DefNode) {
+        if node.as_def_node() is .Some(definition) { check(definition, file, mut offenses) }
+    }
+    move offenses
+}
+
+priv fn check(definition: prism.DefNode, file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(params) = definition.parameters() else { return }
+    let .Some(param) = params.block() else { return }
+    let .Some(block) = param.as_block_parameter_node() else { return }
+    let .Some(arg) = block.name() else { return }
+    let .Some(body) = definition.body() else { return }
+    let name = arg.as_slice()
+    if rn.cops.performance.common.assigned(file.nodes(), body, name) { return }
+    if shadowed(body, name) { return }
+    let calls: Vec<prism.CallNode> = []
+    for id in body.index()..body.end() {
+        let .Some(call) = file.nodes().node(id).as_call_node() else { continue }
+        if call.is_safe_navigation() || call.name().as_slice() != b"call" { continue }
+        let .Some(receiver) = call.receiver() else { continue }
+        if !rn.cops.util.block_argument.is_read(receiver, name) { continue }
+        if rn.cops.util.arguments.block_pass(call).is_some() { return }
+        if rn.shapes.literal_block(call).is_none() { calls.push(call) }
+    }
+    for call in calls {
+        let args = rn.cops.performance.common.arguments(file, call)
+        let value = if args == "" { "yield" } else if call.opening_loc().is_some() { "yield(${args})" } else { "yield ${args}" }
+        offenses.push(rn.cops.performance.common.replace_send(file, COP_NAME, "Use `yield` instead of `${std.text.from_utf8_lossy(name)}.call`.", call, value))
+    }
+}
+
+priv fn shadowed(body: prism.Node, name: [u8]) -> bool {
+    let .Some(root) = rn.shapes.only_statement(body.as_statements_node()) else { return false }
+    let .Some(outer) = root.as_call_node() else { return false }
+    let .Some(literal) = rn.shapes.literal_block(outer) else { return false }
+    let .Some(parameters) = literal.parameters() else { return false }
+    let .Some(args) = parameters.as_block_parameters_node() else { return false }
+    let .Some(list) = args.parameters() else { return false }
+    list.requireds().iter().any({ p => p.location().as_slice() == name })
+}

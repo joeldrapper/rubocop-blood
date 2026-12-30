@@ -52,10 +52,24 @@ what RuboCop 1.92.3 does.
 
 ## Plugins and your own cops
 
-They work, configured as they are now. Extensions such as rubocop-rails and
-rubocop-rspec, and cops you wrote yourself, run in Ruby on the real RuboCop, next to
-the compiled ones. They take the time they always took, so a project with many of
-them gains less: with its own configuration, Discourse takes 8.1 s instead of 13.7 s.
+You can use all 52 cops from rubocop-performance 1.27.0 without installing
+that gem. Load the plugin as usual in `.rubocop.yml`.
+
+```yaml
+plugins:
+  - rubocop-performance
+```
+
+A `Performance` section or an individual cop section such as
+`Performance/Size` also loads the plugin. Its usual defaults apply.
+All 52 bundled cops [run in Blood](src/cops/performance/). If your Ruby
+environment already includes rubocop-performance, that gem takes
+precedence and its cops run in Ruby.
+
+Other plugins such as rubocop-rails and rubocop-rspec, and cops you wrote
+yourself, run in Ruby on the real RuboCop, next to the compiled ones.
+They take the time they always took, so a project with many of them gains
+less. With its own configuration, Discourse takes 8.1 s instead of 13.7 s.
 
 ## Not supported yet
 

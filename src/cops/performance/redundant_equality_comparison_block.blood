@@ -1,0 +1,54 @@
+namespace rn.cops.performance.redundant_equality_comparison_block
+
+pub const COP_NAME: str = "Performance/RedundantEqualityComparisonBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceRedundantEqualityComparisonBlock), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceRedundantEqualityComparisonBlock(Box.new(Configured { allow_regexp: options.is_on_by_default("AllowRegexpMatch") })))
+}
+
+@derive(Copy)
+pub struct Configured { allow_regexp: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"all?", b"any?", b"one?", b"none?"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let block = rn.shapes.literal_block(call)?
+    let name = rn.cops.util.block_argument.named(block)?
+    if std.slice.any(block.parameters()?.location().as_slice(), { ch => ch == 44 }) { return .None }
+    let body = rn.shapes.plain_send(rn.cops.util.blocks.only_statement(block)?)?
+    let method = rn.cops.performance.common.method(body)
+    let lhs = body.receiver()?
+    let rhs = rn.cops.util.arguments.first(body)?
+    let left = lhs.location().as_slice() == name
+    let right = rhs.location().as_slice() == name
+    if !left && !right { return .None }
+    match method {
+        "===" => if !right { return .None }
+        "is_a?" | "kind_of?" => if right { return .None }
+        "==" | "match?" | "=~" => {
+            if method != "==" && cop.allow_regexp { return .None }
+            if rhs.as_call_node() is .Some(other) && other.receiver() is .Some(r) && r.location().as_slice() == lhs.location().as_slice() { return .None }
+        }
+        _ => return .None
+    }
+    let arg = if left { rhs } else { lhs }
+    if rn.shapes.plain_send(arg) is .Some(operand) {
+        for value in rn.cops.util.arguments.all(operand) {
+            for id in value.index()..value.end() {
+                if rn.cops.util.block_argument.is_read(file.nodes().node(id), name) { return .None }
+            }
+        }
+    }
+    let preferred = "${rn.cops.performance.common.method(call)}(${rn.cops.performance.common.text(file, arg)})"
+    .Some(rn.cops.performance.common.replace(file, COP_NAME, "Use `${preferred}` instead of block.", call.message_loc()?.start(), call.location().end(), preferred))
+}

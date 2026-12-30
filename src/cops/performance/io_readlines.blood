@@ -1,0 +1,41 @@
+namespace rn.cops.performance.io_readlines
+
+pub const COP_NAME: str = "Performance/IoReadlines"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceIoReadlines), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceIoReadlines(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, _) in file.nodes().calls_to([b"readlines"]) {
+        let .Some(parent) = file.nodes().parent_node(id) else { continue }
+        let .Some(call) = parent.as_call_node() else { continue }
+        if !rn.cops.performance.common.enumerable_method(rn.cops.performance.common.method(call)) { continue }
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let read = rn.shapes.plain_send(call.receiver()?)?
+    if read.name().as_slice() != b"readlines" { return .None }
+    if read.receiver() is .Some(receiver) && rn.shapes.is_const(receiver) && (receiver.kind() != .ConstantReadNode || !rn.shapes.is_global_const(receiver, [b"IO", b"File"]) || rn.shapes.has_parser_args(call)) { return .None }
+    let name = rn.cops.performance.common.method(call)
+    let good = if name == "each" { "each_line" } else { "each_line.${name}" }
+    let begin = read.message_loc()?.start()
+    let offense = rn.cops.performance.common.offense(file, COP_NAME, "Use `${good}` instead of `readlines.${name}`.", begin, call.message_loc()?.end())
+    if read.receiver().is_none() || rn.shapes.is_const(read.receiver()?) { return .Some(move offense) }
+    let (_, send_end) = rn.shapes.send_range(call)
+    let end = if name == "each" { send_end } else { call.call_operator_loc()?.start() }
+    let value = if rn.shapes.has_parser_args(read) { "each_line(${rn.cops.performance.common.arguments(file, read)})" } else { "each_line" }
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, file.source.text_bytes(value))]))
+}

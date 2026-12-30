@@ -22,7 +22,7 @@ pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Ve
         if elements.len() < 2 { continue }
         let keys = keys(elements)
         if rn.cops.util.quick_compare.all_differ(keys) { continue }
-        keys.retain { key => is_constant(key) || is_recursive_basic_literal(key, whitequark) }
+        keys.retain { key => is_constant(key) || rn.cops.util.basic_literal.is_recursive_basic_literal(key, whitequark) }
         for duplicate in duplicates(keys, whitequark, file) { offenses.push(offense(duplicate)) }
     }
     move offenses
@@ -51,79 +51,3 @@ priv fn offense(key: prism.Node) -> rn.offense.Offense {
 
 /// `const_type?`: `__ENCODING__` is `Encoding::UTF_8`.
 priv fn is_constant(node: prism.Node) -> bool { rn.shapes.is_const(node) || node.kind() == .SourceEncodingNode }
-
-/// `recursive_basic_literal?` of Parser's node for `node`. The Parser gem folds
-/// the sign of `- 1` into the literal.
-priv fn is_recursive_basic_literal(node: prism.Node, whitequark: bool) -> bool {
-    match node.kind() {
-        .StringNode | .XStringNode | .RegularExpressionNode | .SymbolNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => return true
-        .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => return true
-        _ => {}
-    }
-    if parts(node) is .Some(parts) { return parts.all { part => is_literal_part(part, whitequark) } }
-    if children(node) is .Some(children) { return children.all { child => is_recursive_basic_literal(child, whitequark) } }
-    if node.as_and_node() is .Some(both) { return is_recursive_basic_literal(both.left(), whitequark) && is_recursive_basic_literal(both.right(), whitequark) }
-    if node.as_or_node() is .Some(either) { return is_recursive_basic_literal(either.left(), whitequark) && is_recursive_basic_literal(either.right(), whitequark) }
-    if node.as_assoc_node() is .Some(pair) { return is_recursive_basic_literal(pair.key(), whitequark) && is_recursive_basic_literal(pair.value(), whitequark) }
-    if node.as_range_node() is .Some(range) { return is_missing_or_literal(range.left(), whitequark) && is_missing_or_literal(range.right(), whitequark) }
-    if node.as_parentheses_node() is .Some(parentheses) { return is_missing_or_literal(parentheses.body(), whitequark) }
-    node.as_call_node() is .Some(call) && is_literal_operation(call, whitequark)
-}
-
-/// The parts of a literal with interpolation.
-priv fn parts(node: prism.Node) -> Option<prism.NodeList> {
-    match node.kind() {
-        .InterpolatedStringNode => .Some(node.as_interpolated_string_node()?.parts())
-        .InterpolatedSymbolNode => .Some(node.as_interpolated_symbol_node()?.parts())
-        .InterpolatedXStringNode => .Some(node.as_interpolated_x_string_node()?.parts())
-        .InterpolatedRegularExpressionNode => .Some(node.as_interpolated_regular_expression_node()?.parts())
-        _ => .None
-    }
-}
-
-/// The nodes that make up a collection, or a list of statements.
-priv fn children(node: prism.Node) -> Option<prism.NodeList> {
-    match node.kind() {
-        .ArrayNode => .Some(node.as_array_node()?.elements())
-        .HashNode => .Some(node.as_hash_node()?.elements())
-        .KeywordHashNode => .Some(node.as_keyword_hash_node()?.elements())
-        .StatementsNode => .Some(node.as_statements_node()?.body())
-        _ => .None
-    }
-}
-
-priv fn is_literal_part(part: prism.Node, whitequark: bool) -> bool {
-    if part.as_embedded_statements_node() is .Some(embedded) {
-        return match embedded.statements() {
-            .Some(statements) => is_recursive_basic_literal(statements.as_node(), whitequark)
-            .None => true
-        }
-    }
-    // `#@a` is the variable itself.
-    part.kind() != .EmbeddedVariableNode && is_recursive_basic_literal(part, whitequark)
-}
-
-priv fn is_missing_or_literal(node: Option<prism.Node>, whitequark: bool) -> bool {
-    match node {
-        .Some(node) => is_recursive_basic_literal(node, whitequark)
-        .None => true
-    }
-}
-
-/// An operator or `not` on literals: `1 * 2`, `!true`.
-priv fn is_literal_operation(call: prism.CallNode, whitequark: bool) -> bool {
-    if whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
-    if !is_literal_operator(call.name().as_slice()) || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
-    let .Some(receiver) = call.receiver() else { return false }
-    is_recursive_basic_literal(receiver, whitequark) && rn.cops.util.arguments.all(call).all { argument => is_recursive_basic_literal(argument, whitequark) }
-}
-
-/// `COMPARISON_OPERATORS`, `*`, `!` and `<=>`
-priv fn is_literal_operator(name: [u8]) -> bool {
-    match name.len() {
-        1 => name == b">" || name == b"<" || name == b"*" || name == b"!"
-        2 => name == b"==" || name == b"!=" || name == b"<=" || name == b">="
-        3 => name == b"===" || name == b"<=>"
-        _ => false
-    }
-}

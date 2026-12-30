@@ -11,7 +11,7 @@ Gem::Specification.new do |spec|
   spec.authors = ['Joel Drapper']
   spec.summary = "A fast, compiled replacement for RuboCop's command line."
   spec.description = "Runs RuboCop #{RuboCop::Blood::RUBOCOP_VERSION}'s cops natively: the same configuration, " \
-                     'offenses and corrections in a fraction of the time. Cops from plugins still run in Ruby.'
+                     'offenses and corrections in a fraction of the time. Includes RuboCop Performance.'
   spec.homepage = 'https://github.com/joeldrapper/rubocop-blood'
   spec.license = 'MIT'
   spec.required_ruby_version = '>= 4.0'
@@ -19,6 +19,7 @@ Gem::Specification.new do |spec|
     LICENSE README.md THIRD-PARTY-NOTICES.md exe/rubocop-blood lib/rubocop-blood.rb
     lib/rubocop/blood/version.rb libexec/rubocop-blood ruby/config_helper.rb
   ]
+  spec.files.concat Dir['vendor/rubocop-performance/{LICENSE.txt,lib/**/*.rb,config/*.yml}']
   spec.bindir = 'exe'
   spec.executables = ['rubocop-blood']
   spec.metadata['rubygems_mfa_required'] = 'true'

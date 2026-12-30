@@ -1,0 +1,51 @@
+namespace rn.cops.performance.map_compact
+
+pub const COP_NAME: str = "Performance/MapCompact"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceMapCompact), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceMapCompact(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"compact"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if rn.shapes.has_parser_args(call) { return .None }
+    let map = call.receiver()?.as_call_node()?
+    if !rn.cops.performance.common.mapping(map) || map.arguments().is_some() || (!rn.cops.performance.common.plain_block(file, map) && rn.cops.performance.common.pass_symbol(map).is_none()) { return .None }
+    let selector = map.message_loc()?
+    let compact = call.message_loc()?
+    let line = rn.cops.util.line0(file.source, compact.start())
+    let edits: Vec<rn.offense.Edit> = [rn.cops.performance.common.rename(selector, "filter_map")]
+    if line != rn.cops.util.line0(file.source, selector.start()) && separate_line(file, call, line) {
+        edits.push(rn.shapes.whole_lines_removal(file.source.raw, compact.start(), compact.end()))
+    } else {
+        let dot = call.call_operator_loc()?
+        edits.push(rn.offense.Edit.remove(dot.start(), dot.end()))
+        edits.push(rn.offense.Edit.remove(compact.start(), compact.end()))
+    }
+    .Some(rn.offense.Offense.new(COP_NAME, "Use `filter_map` instead.", selector.start(), compact.end()).corrected_by(move edits))
+}
+
+/// Parser's parent send ends before its block. In `end.compact.sort_by do`
+/// the next method is on the same line even when its block spans many.
+priv fn separate_line(file: rn.cops.FileContext, call: prism.CallNode, line: u64) -> bool {
+    if rn.shapes.literal_block(call).is_some() { return false }
+    let .Some(parent) = file.nodes().parent_node(call.as_node().index()) else { return false }
+    let .Some(next) = parent.as_call_node() else { return false }
+    let .Some(op) = next.call_operator_loc() else { return false }
+    let (_, end) = rn.shapes.send_range(next)
+    op.as_slice() == b"." && line != rn.cops.util.line0(file.source, end)
+}

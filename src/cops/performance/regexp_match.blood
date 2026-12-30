@@ -1,0 +1,134 @@
+namespace rn.cops.performance.regexp_match
+
+pub const COP_NAME: str = "Performance/RegexpMatch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceRegexpMatch), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceRegexpMatch(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    let matches: Vec<prism.CallNode> = []
+    for (id, call) in nodes.calls_to([b"match", b"=~", b"!~", b"==="]) {
+        if candidate(file, call) && !(nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode) { matches.push(call) }
+    }
+    if matches.is_empty() { return move offenses }
+
+    // Collect reads once per file, including the long names from English.
+    let references: Vec<(u32, u64)> = []
+    for id in nodes.ids_of_any([.BackReferenceReadNode, .NumberedReferenceReadNode, .GlobalVariableReadNode]) {
+        let node = nodes.node(id)
+        if node.kind() == .GlobalVariableReadNode && !match_global(rn.cops.performance.common.text(file, node)) { continue }
+        references.push((enclosing_scope(nodes, id), node.location().start()))
+    }
+    for (id, call) in nodes.calls_to([b"last_match"]) {
+        if !call.is_safe_navigation() && rn.cops.util.arguments.count(call) <= 1 && call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Regexp"]) {
+            references.push((enclosing_scope(nodes, id), call.location().start()))
+        }
+    }
+    for call in matches {
+        if !condition(nodes, call) || (!references.is_empty() && used(nodes, call, matches, references)) { continue }
+        if offense(call, file) is .Some(found) { offenses.push(move found) }
+    }
+    move offenses
+}
+
+priv fn literal(node: prism.Node) -> bool { rn.cops.performance.common.regexp(node) || rn.cops.util.parser_literal.is_sym(node) || rn.cops.performance.common.string(node).is_some() }
+
+priv fn candidate(file: rn.cops.FileContext, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    let name = call.name().as_slice()
+    if name == b"match" {
+        if rn.cops.util.arguments.count(call) == 2 && rn.cops.util.arguments.last(call) is .Some(pos) { return rn.cops.performance.common.integer(file, pos).is_some() }
+        return rn.cops.util.arguments.only(call) is .Some(arg) && (literal(arg) || (call.receiver() is .Some(r) && literal(r)))
+    }
+    if rn.cops.util.arguments.count(call) != 1 { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    if name != b"===" { return true }
+    receiver.as_regular_expression_node() is .Some(regex) && !regex.content_loc().as_slice().is_empty() && regex.closing_loc().as_slice().len() <= 2
+}
+
+priv fn condition(nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> bool {
+    let id = call.as_node().index()
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    if parent.as_if_node() is .Some(branch) { return branch.predicate().index() == id }
+    if parent.as_unless_node() is .Some(branch) { return branch.predicate().index() == id }
+    parent.kind() == .WhenNode && nodes.parent_node(parent.index()) is .Some(outer) && outer.as_case_node() is .Some(cases) && cases.predicate().is_none()
+}
+
+priv fn match_global(name: str) -> bool {
+    match name {
+        "$$~" | "$$MATCH" | "$$PREMATCH" | "$$POSTMATCH" | "$$LAST_PAREN_MATCH" | "$$LAST_MATCH_INFO" => true
+        _ => false
+    }
+}
+
+priv fn enclosing_scope(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u32 {
+    for parent in nodes.ancestors(id) {
+        match nodes.kind(parent) {
+            .DefNode | .ClassNode | .ModuleNode => return parent
+            _ => {}
+        }
+    }
+    nodes.root()
+}
+
+/// For a modifier, the branch can read the captures even though it
+/// precedes the condition in the source.
+priv fn position(nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> u64 {
+    if nodes.parent_node(call.as_node().index()) is .Some(parent) {
+        if parent.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some() && branch.end_keyword_loc().is_none() { return parent.location().start() }
+        if parent.as_unless_node() is .Some(branch) && branch.end_keyword_loc().is_none() { return parent.location().start() }
+    }
+    call.location().start()
+}
+
+priv fn used(nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode, matches: [prism.CallNode], references: [(u32, u64)]) -> bool {
+    let root = enclosing_scope(nodes, call.as_node().index())
+    let start = position(nodes, call)
+    let next = nodes.node(nodes.root()).location().end()
+    for other in matches {
+        if position(nodes, other) > start && enclosing_scope(nodes, other.as_node().index()) == root {
+            next = other.location().start()
+            break
+        }
+    }
+    for (parent, at) in references {
+        if parent == root && at >= start && at <= next { return true }
+    }
+    false
+}
+
+priv fn offense(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let selector = call.message_loc()?
+    let negative = call.name().as_slice() == b"!~"
+    let bang = if negative { "!" } else { "" }
+    let message = "Use `${bang}match?` instead of `${rn.cops.performance.common.method(call)}` when `MatchData` is not used."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, call.location().start(), call.location().end())
+    if call.name().as_slice() == b"match" { return .Some(offense.corrected_by([rn.cops.performance.common.rename(selector, "match?")])) }
+    let lhs = call.receiver()?
+    let rhs = rn.cops.util.arguments.only(call)?
+    let left = lhs.location()
+    let right = rhs.location()
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let known = literal(lhs) || rn.shapes.is_const(lhs)
+    let swap = !known && (literal(rhs) || rn.shapes.is_const(rhs))
+    let _ = corrector.replace(left.end(), right.start(), std.bytes.of_str(if known || swap { ".match?(" } else { "&.match?(" }))
+    if swap {
+        let _ = corrector.replace(left.start(), left.end(), right.as_slice())
+        let _ = corrector.replace(right.start(), right.end(), left.as_slice())
+    }
+    if !file.source.raw[left.end()..right.start()].ends_with(b"(") {
+        let _ = corrector.insert_after(right.start(), right.end(), b")")
+    }
+    if negative { let _ = corrector.insert_before(left.start(), left.end(), b"!") }
+    .Some(offense.corrected_with(move corrector))
+}

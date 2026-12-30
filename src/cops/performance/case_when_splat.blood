@@ -1,0 +1,79 @@
+namespace rn.cops.performance.case_when_splat
+
+pub const COP_NAME: str = "Performance/CaseWhenSplat"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceCaseWhenSplat), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceCaseWhenSplat(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, node) in file.nodes().of(.CaseNode) {
+        let .Some(case_node) = node.as_case_node() else { continue }
+        let branches = case_node.conditions()
+        let later = false
+        let found: Vec<rn.offense.Offense> = []
+        for offset in 0..branches.len() {
+            let i = branches.len() - offset - 1
+            let .Some(branch) = branches.at(i).as_when_node() else { continue }
+            let conditions = branch.conditions()
+            let reorder = later
+            let first: Option<prism.Node> = .None
+            for j in 0..conditions.len() {
+                let item = conditions.at(conditions.len() - j - 1)
+                if item.as_splat_node() is .Some(splat) && splat.expression() is .Some(expr) && expr.kind() != .ArrayNode {
+                    if later { first = .Some(item) }
+                } else { later = true }
+            }
+            if first is .Some(item) {
+                let message = "Reordering `when` conditions with a splat to the end of the `when` branches can improve performance."
+                let edits = correction(file, branch, branches, i, reorder)
+                found.push(rn.offense.Offense.new(COP_NAME, move message, branch.location().start(), item.location().end()).corrected_with(move edits))
+            }
+        }
+        while (try found.pop()) is .Ok(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn correction(file: rn.cops.FileContext, branch: prism.WhenNode, branches: prism.NodeList, i: u64, reorder: bool) -> rn.corrector.Corrector {
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let items = branch.conditions()
+    let parts: Vec<str> = []
+    for splat in [false, true] {
+        for item in items.iter() {
+            if (item.kind() == .SplatNode) == splat { parts.push(rn.cops.performance.common.text(file, item)) }
+        }
+    }
+    let conditions = std.text.join(parts, ", ")
+    if !reorder {
+        let _ = corrector.replace(items.at(0).location().start(), items.at(items.len() - 1).location().end(), file.source.text_bytes(conditions))
+        return move corrector
+    }
+    let begin = branch.location().start()
+    let text = "\n${" ".repeat(rn.cops.util.column(file.source, begin))}when ${conditions}"
+    if branch.statements() is .Some(body) {
+        let start = body.location().start()
+        let sep = if rn.cops.util.line0(file.source, start) == rn.cops.util.line0(file.source, begin) { " then " } else { "\n${" ".repeat(rn.cops.util.column(file.source, start))}" }
+        text.push("${sep}${rn.cops.performance.common.text(file, body.as_node())}")
+    } else { text.push("\n") }
+    let comments: Vec<str> = []
+    for comment in file.parse.comments() {
+        let loc = comment.location()
+        if rn.cops.util.line0(file.source, loc.start()) >= rn.cops.util.line0(file.source, begin) && rn.cops.util.line0(file.source, loc.start()) < rn.cops.util.line0(file.source, branches.at(i + 1).location().start()) {
+            comments.push("${" ".repeat(rn.cops.util.column(file.source, loc.start()))}${file.source.exact_text(loc.start(), loc.end())}")
+        }
+    }
+    text.push(std.text.join(comments, "\n"))
+    let last = branches.at(branches.len() - 1).location()
+    let _ = corrector.remove(begin, branches.at(i + 1).location().start())
+    let _ = corrector.insert_after(last.start(), last.end(), file.source.text_bytes(text))
+    move corrector
+}

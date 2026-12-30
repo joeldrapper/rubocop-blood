@@ -1,7 +1,7 @@
 # Developing rubocop-blood
 
 - [`PLAN.md`](../PLAN.md): milestones and open tasks
-- [`COPS.md`](../COPS.md) / [`cops.json`](../cops.json): every cop, default
+- [`COPS.md`](../COPS.md) / [`cops.json`](../cops.json): every core cop, default
   enablement, measured cost, port status (generated from each cop's file in
   `src/cops/`; CI regenerates them on `main`)
 - [`DECISIONS.md`](../DECISIONS.md): pinned RuboCop version, speedup target,
@@ -37,6 +37,25 @@ blood test --tag integration        # runs target/release/rubocop-blood
 - `RUBOCOP_BLOOD_ISEQ_CACHE=dir`: where workers cache compiled Ruby
   (default `~/.cache/rubocop-blood/iseq`, or under `$XDG_CACHE_HOME`);
   empty turns the cache off.
+
+## Performance cops
+
+Each release targets the latest rubocop-performance compatible with the
+pinned RuboCop. The gem version still follows RuboCop core. The snapshot
+in `vendor/rubocop-performance/` contains the upstream `lib/`, `config/`
+and `LICENSE.txt` from the revision in `bench/specs/sources.txt`. Keep it
+in sync with `bench/specs/gems.txt` when updating the plugin.
+
+All 52 cops in the 1.27.0 snapshot have native implementations. Keep
+them in `src/cops/performance/` and run
+`ruby bench/cops_scaffold.rb`. Ruby supplies the registry, default settings
+and target version filters. Give each autocorrectable port its native
+correction and set `AUTOCORRECTS` before adding it to dispatch.
+
+To exercise native ports, run rubocop-blood in a Ruby environment without
+rubocop-performance. An installed gem takes precedence. Set
+`RUBOCOP_BLOOD_EXPECT_NATIVE=Performance` to catch an unintended
+fallback. The upstream side of the differential harness needs the gem.
 
 ## Differential harness
 

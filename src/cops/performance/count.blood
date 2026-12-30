@@ -1,0 +1,51 @@
+namespace rn.cops.performance.count
+
+pub const COP_NAME: str = "Performance/Count"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceCount), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceCount(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"count", b"length", b"size"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if rn.shapes.has_parser_args(call) || rn.cops.performance.common.block_parent(file, call) { return .None }
+    let first = call.receiver()?.as_call_node()?
+    let reject = first.name().as_slice() == b"reject"
+    if (!reject && !rn.cops.performance.common.selection(first)) || !rn.cops.performance.common.enumerable(file, first) { return .None }
+    if rn.shapes.literal_block(first) is .Some(block) && block.body().is_none() { return .None }
+    let selector = first.message_loc()?
+    let (_, end) = rn.shapes.send_range(call)
+    let begin = call.call_operator_loc()?.start()
+    while begin > first.location().end() && rn.cops.util.is_space(file.source.raw[begin - 1]) { begin -= 1 }
+    let edits: Vec<rn.offense.Edit> = [rn.cops.performance.common.rename(selector, "count")]
+    if reject {
+        if rn.shapes.literal_block(first) is .Some(block) {
+            let target = block.body()?.as_statements_node()?.body().last()?
+            if target.as_parentheses_node() is .Some(parens) { target = parens.body()?.as_statements_node()?.body().last()? }
+            edits.push(rn.offense.Edit.replace(target.location().start(), target.location().end(), file.source.text_bytes("!(${rn.cops.performance.common.text(file, target)})")))
+        } else {
+            let value = if rn.cops.performance.common.pass_symbol(first) is .Some(sym) { " { |element| !element.${sym} }" } else {
+                let arg = rn.cops.util.arguments.block_pass(first)?.as_block_argument_node()?.expression()?
+                " { !${rn.cops.performance.common.text(file, arg)}.call }"
+            }
+            edits.push(rn.offense.Edit.replace(first.opening_loc()?.start(), first.location().end(), file.source.text_bytes(value)))
+        }
+    }
+    edits.push(rn.offense.Edit.remove(begin, end))
+    let message = "Use `count` instead of `${rn.cops.performance.common.method(first)}...${rn.cops.performance.common.method(call)}`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), end).corrected_by(move edits))
+}

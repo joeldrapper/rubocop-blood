@@ -1,0 +1,44 @@
+namespace rn.cops.performance.redundant_string_chars
+
+pub const COP_NAME: str = "Performance/RedundantStringChars"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceRedundantStringChars), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceRedundantStringChars(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"[]", b"slice", b"first", b"last", b"take", b"length", b"size", b"empty?"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let chars = rn.shapes.plain_send(call.receiver()?)?
+    if chars.receiver().is_none() || chars.name().as_slice() != b"chars" || rn.shapes.has_parser_args(chars) { return .None }
+    let method = rn.cops.performance.common.method(call)
+    if rn.cops.util.arguments.count(call) == 2 || (method == "last" && rn.shapes.has_parser_args(call)) { return .None }
+    let args = rn.cops.performance.common.arguments(file, call)
+    let bad = if method == "[]" { "chars[${args}]" } else if args == "" { "chars.${method}" } else { "chars.${method}(${args})" }
+    let good = match method {
+        "last" => "[-1]"
+        "take" => "[0...${rn.cops.performance.common.text(file, rn.cops.util.arguments.first(call)?)}].chars"
+        "slice" => "[${args}].chars"
+        "[]" | "first" => if rn.cops.util.arguments.first(call) is .Some(arg) {
+            if arg.kind() == .RangeNode { "[${args}].chars" } else if method == "first" { "[0...${rn.cops.performance.common.text(file, arg)}].chars" } else { "[${rn.cops.performance.common.text(file, arg)}]" }
+        } else { "[0]" }
+        _ => ".${method}"
+    }
+    let (_, end) = rn.shapes.send_range(call)
+    let edit = rn.offense.Edit.replace(chars.call_operator_loc()?.start(), end, file.source.text_bytes(good))
+    .Some(rn.cops.performance.common.offense(file, COP_NAME, "Use `${good}` instead of `${bad}`.", chars.message_loc()?.start(), end).corrected_by([move edit]))
+}

@@ -1,0 +1,50 @@
+namespace rn.cops.performance.detect
+
+pub const COP_NAME: str = "Performance/Detect"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceDetect), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceDetect(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"first", b"last", b"[]"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let first = call.receiver()?.as_call_node()?
+    if !rn.cops.performance.common.selection(first) || !rn.cops.performance.common.enumerable(file, first) { return .None }
+    if rn.shapes.literal_block(first) is .Some(block) && block.body().is_none() { return .None }
+    if first.receiver() is .Some(receiver) && receiver.as_call_node() is .Some(inner) && inner.name().as_slice() == b"lazy" && inner.receiver().is_some() { return .None }
+    let method = rn.cops.performance.common.method(call)
+    let (last, suffix) = if method == "[]" {
+        if first.is_safe_navigation() { return .None }
+        let index = rn.cops.performance.common.integer(file, rn.cops.util.arguments.only(call)?)?.to_str()
+        if index != "0" && index != "-1" { return .None }
+        (index == "-1", "[${index}]")
+    } else {
+        if rn.shapes.has_parser_args(call) { return .None }
+        (method == "last", ".${method}")
+    }
+    let prefer = preferred(file) ?? "detect"
+    let replacement = if last { "reverse.${prefer}" } else { prefer.clone() }
+    let message = "Use `${replacement}` instead of `${rn.cops.performance.common.method(first)}${suffix}`."
+    let selector = first.message_loc()?
+    let end = call.message_loc()?.end()
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), end).corrected_by([rn.cops.performance.common.rename(selector, replacement), rn.offense.Edit.remove(first.location().end(), end)]))
+}
+
+priv fn preferred(file: rn.cops.FileContext) -> Option<str> {
+    .Some(file.config.for_cop("Style/CollectionMethods")?.get("PreferredMethods")?.get("detect")?.as_str()?.to_owned())
+}

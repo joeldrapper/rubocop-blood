@@ -1,0 +1,49 @@
+namespace rn.cops.performance.double_start_end_with
+
+pub const COP_NAME: str = "Performance/DoubleStartEndWith"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceDoubleStartEndWith), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceDoubleStartEndWith(Box.new(Configured { aliases: options.is_on("IncludeActiveSupportAliases") })))
+}
+
+@derive(Copy)
+pub struct Configured { aliases: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in file.nodes().ids_of_any([.OrNode, .AndNode]) {
+        if cop.check(file, file.nodes().node(id)) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, node: prism.Node) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let (left, right, bang) = if node.as_or_node() is .Some(either) {
+        (either.left(), either.right(), "")
+    } else {
+        let both = node.as_and_node()?
+        (negated(both.left())?, negated(both.right())?, if both.left().location().as_slice().starts_with(b"!") { "!" } else { "" })
+    }
+    let first = rn.shapes.unwrapped_call(left)?
+    let second = rn.shapes.unwrapped_call(right)?
+    let name = rn.cops.performance.common.method(first)
+    if name != "start_with?" && name != "end_with?" && !(cop.aliases && (name == "starts_with?" || name == "ends_with?")) { return .None }
+    let receiver = first.receiver()?
+    if first.name().as_slice() != second.name().as_slice() || !rn.cops.util.parser_eq.ParserEq.for_file(file).equal(receiver, second.receiver()?) { return .None }
+    if !rn.cops.util.arguments.all(second).all({ arg => rn.cops.performance.common.pure(file, arg) }) { return .None }
+    let combined = "${rn.cops.performance.common.arguments(file, first)}, ${rn.cops.performance.common.arguments(file, second)}"
+    let dot = if first.is_safe_navigation() { "&." } else { "." }
+    let message = "Use `${bang}${rn.cops.performance.common.text(file, receiver)}${dot}${name}(${combined})` instead of `${rn.cops.performance.common.text(file, node)}`."
+    let edit = rn.offense.Edit.replace(rn.cops.util.arguments.first(first)?.location().start(), rn.cops.util.arguments.last(second)?.location().end(), file.source.text_bytes(combined))
+    .Some(rn.cops.performance.common.offense(file, COP_NAME, move message, node.location().start(), node.location().end()).corrected_by([move edit]))
+}
+
+priv fn negated(node: prism.Node) -> Option<prism.Node> {
+    let call = rn.shapes.plain_send(node)?
+    if call.name().as_slice() != b"!" { return .None }
+    call.receiver()
+}

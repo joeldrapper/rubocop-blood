@@ -1,0 +1,90 @@
+namespace rn.cops.performance.collection_literal_in_loop
+
+pub const COP_NAME: str = "Performance/CollectionLiteralInLoop"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceCollectionLiteralInLoop), notes: "rubocop-performance 1.27.0" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceCollectionLiteralInLoop(Box.new(Configured { minimum: rn.cops.performance.common.number_option(options, "MinSize", 1) })))
+}
+
+@derive(Copy)
+pub struct Configured { minimum: i64 }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in file.nodes().ids_of_any([.ArrayNode, .HashNode]) {
+        let .Some(parent) = file.nodes().parent_node(id) else { continue }
+        let .Some(call) = parent.as_call_node() else { continue }
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    if call.is_safe_navigation() { return .None }
+    let receiver = call.receiver()?
+    let (name, size) = if receiver.as_array_node() is .Some(array) {
+        if file.config.target_ruby_version() >= 3.4 && call.name().as_slice() == b"include?" && optimized(call) { return .None }
+        ("Array", array.elements().len())
+    } else if receiver.as_hash_node() is .Some(hash) { ("Hash", hash.elements().len()) } else { return .None }
+    if size.to_i64() < cop.minimum || !allowed(name, rn.cops.performance.common.method(call)) || !rn.cops.util.basic_literal.is_recursive_basic_literal(receiver, file.config.parser_engine() == "parser_whitequark") { return .None }
+    for id in file.nodes().ancestors(receiver.index()) {
+        let node = file.nodes().node(id)
+        if node.kind() == .ForNode || node.kind() == .WhileNode || node.kind() == .UntilNode || loop_block(file, node, receiver) {
+            let message = "Avoid immutable ${name} literals in loops. It is better to extract it into a local variable or a constant."
+            return .Some(rn.offense.Offense.new(COP_NAME, move message, receiver.location().start(), receiver.location().end()))
+        }
+    }
+    .None
+}
+
+priv fn loop_block(file: rn.cops.FileContext, node: prism.Node, receiver: prism.Node) -> bool needs { std.sys.Env } {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.is_safe_navigation() || !rn.cops.performance.common.plain_block(file, call) { return false }
+    if call.name().as_slice() == b"loop" && call.arguments().is_none() {
+        return call.receiver().is_none() || (call.receiver() is .Some(r) && r.kind() == .ConstantReadNode && rn.shapes.is_global_const(r, [b"Kernel"]))
+    }
+    if !rn.cops.performance.common.enumerable_method(rn.cops.performance.common.method(call)) { return false }
+    if call.receiver() is .Some(r) {
+        if file.nodes().contains(r.index(), receiver.index()) { return false }
+        let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+        for id in r.index()..r.end() {
+            if file.nodes().kind(id) == receiver.kind() && eq.equal(file.nodes().node(id), receiver) { return false }
+        }
+    }
+    true
+}
+
+priv fn optimized(call: prism.CallNode) -> bool {
+    let .Some(arg) = rn.cops.util.arguments.only(call) else { return false }
+    while rn.shapes.plain_send(arg) is .Some(inner) {
+        if rn.shapes.has_parser_args(inner) { return false }
+        let .Some(receiver) = inner.receiver() else { return true }
+        arg = receiver
+    }
+    arg.kind() == .SelfNode || arg.kind() == .LocalVariableReadNode || arg.kind() == .InstanceVariableReadNode || rn.cops.performance.common.string(arg).is_some()
+}
+
+priv fn allowed(kind: str, method: str) -> bool {
+    if rn.cops.performance.common.enumerable_method(method) { return true }
+    if kind == "Array" { return std.slice.any([
+        "&", "*", "+", "-", "<=>", "==",
+        "[]", "assoc", "at", "bsearch", "bsearch_index", "combination",
+        "deconstruct", "difference", "dig", "each_index", "empty?", "eql?",
+        "fetch", "flatten", "hash", "index", "inspect", "intersection",
+        "join", "last", "length", "pack", "permutation", "product",
+        "rassoc", "repeated_combination", "repeated_permutation", "reverse", "rindex", "rotate",
+        "sample", "shuffle", "size", "slice", "to_ary", "to_s",
+        "transpose", "union", "values_at", "|"
+    ], { name => name == method }) }
+    std.slice.any([
+        "<", "<=", "==", ">", ">=", "[]",
+        "assoc", "dig", "each_key", "each_pair", "each_value", "empty?",
+        "eql?", "fetch", "fetch_values", "flatten", "has_key?", "has_value?",
+        "hash", "inspect", "invert", "key", "key?", "keys?",
+        "length", "merge", "rassoc", "rehash", "size", "slice",
+        "to_hash", "to_proc", "to_s", "transform_keys", "transform_values", "value?",
+        "values", "values_at"
+    ], { name => name == method })
+}

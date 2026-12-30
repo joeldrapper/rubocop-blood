@@ -1,0 +1,133 @@
+namespace rn.cops.performance.common
+
+pub fn text(file: rn.cops.FileContext, node: prism.Node) -> str { file.source.exact_text(node.location().start(), node.location().end()) }
+
+pub fn method(call: prism.CallNode) -> str { std.text.from_utf8_lossy(call.name().as_slice()) }
+
+pub fn arguments(file: rn.cops.FileContext, call: prism.CallNode) -> str { std.text.join([text(file, arg) for arg in rn.cops.util.arguments.all(call)], ", ") }
+
+pub fn is_string(node: prism.Node) -> bool { node.kind() == .StringNode || node.kind() == .InterpolatedStringNode || node.kind() == .SourceFileNode }
+
+pub fn string(node: prism.Node) -> Option<str> {
+    let string = node.as_string_node()?
+    if !rn.cops.util.parser_literal.is_str(string) { return .None }
+    .Some(std.text.from_utf8_lossy(string.unescaped()))
+}
+
+pub fn integer(file: rn.cops.FileContext, node: prism.Node) -> Option<std.bigint.BigInt> {
+    rn.cops.util.integer.big_value(node, file.source.raw, file.config.parser_engine() == "parser_whitequark")
+}
+
+pub fn literal(node: prism.Node) -> bool {
+    match node.kind() {
+        .ArrayNode | .HashNode | .RangeNode | .IntegerNode | .FloatNode | .ImaginaryNode | .RationalNode | .TrueNode | .FalseNode | .NilNode | .StringNode | .InterpolatedStringNode | .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .SourceFileNode | .SourceLineNode | .SourceEncodingNode => true
+        _ => false
+    }
+}
+
+pub fn offense(file: rn.cops.FileContext, name: str, move message: str, begin: u64, end: u64) -> rn.offense.Offense {
+    let state = file.source.formatted_state(message)
+    rn.offense.Offense.new(name, move message, begin, end).with_message_state(state)
+}
+
+pub fn replace(file: rn.cops.FileContext, name: str, move message: str, begin: u64, end: u64, replacement: str) -> rn.offense.Offense {
+    offense(file, name, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, file.source.text_bytes(replacement))])
+}
+
+pub fn replace_send(file: rn.cops.FileContext, name: str, move message: str, call: prism.CallNode, replacement: str) -> rn.offense.Offense {
+    let (begin, end) = rn.shapes.send_range(call)
+    replace(file, name, move message, begin, end, replacement)
+}
+
+pub fn assigned(nodes: rn.cops.nodes.NodeIndex, scope: prism.Node, name: [u8]) -> bool {
+    for id in scope.index()..scope.end() {
+        let n = nodes.node(id)
+        if n.as_local_variable_write_node() is .Some(v) && v.name().as_slice() == name { return true }
+        if n.as_local_variable_target_node() is .Some(v) && v.name().as_slice() == name { return true }
+        if n.as_local_variable_operator_write_node() is .Some(v) && v.name().as_slice() == name { return true }
+        if n.as_local_variable_or_write_node() is .Some(v) && v.name().as_slice() == name { return true }
+        if n.as_local_variable_and_write_node() is .Some(v) && v.name().as_slice() == name { return true }
+    }
+    false
+}
+
+pub fn plain_block(file: rn.cops.FileContext, call: prism.CallNode) -> bool {
+    rn.cops.util.blocks.is_plain_block(call.as_node(), file.config.target_ruby_version() >= 2.7, file.config.it_block())
+}
+
+pub fn pass_symbol(call: prism.CallNode) -> Option<str> {
+    let arg = rn.cops.util.arguments.first(call)?.as_block_argument_node()?.expression()?
+    if !rn.cops.util.parser_literal.is_sym(arg) { return .None }
+    .Some(std.text.from_utf8_lossy(arg.as_symbol_node()?.unescaped()))
+}
+
+/// Parser's parent is a `block` both for `xs.count { ... }` and when
+/// the call is the entire body of an ordinary block or lambda.
+pub fn block_parent(file: rn.cops.FileContext, call: prism.CallNode) -> bool {
+    let nodes = file.nodes()
+    let id = call.as_node().index()
+    if call.block().is_some() { return plain_block(file, call) }
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let .Some(statements) = nodes.node(parent).as_statements_node() else { return false }
+    if statements.body().len() != 1 { return false }
+    let .Some(outer) = nodes.parent_node(parent) else { return false }
+    if outer.as_block_node() is .Some(block) { return rn.cops.util.blocks.kind_of(block, file.config.target_ruby_version() >= 2.7, file.config.it_block()) == .Block }
+    outer.kind() == .LambdaNode && rn.cops.util.blocks.is_plain_block(outer, file.config.target_ruby_version() >= 2.7, file.config.it_block())
+}
+
+pub fn enumerable(file: rn.cops.FileContext, call: prism.CallNode) -> bool {
+    call.arguments().is_none() && (plain_block(file, call) || rn.cops.util.arguments.block_pass(call).is_some())
+}
+
+pub fn selection(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    name == b"select" || name == b"find_all" || name == b"filter"
+}
+
+pub fn mapping(call: prism.CallNode) -> bool { call.name().as_slice() == b"map" || call.name().as_slice() == b"collect" }
+
+pub fn rename(selector: prism.Location, name: str) -> rn.offense.Edit { rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(name)) }
+
+pub fn number_option(options: rn.config.config.CopConfig, key: str, fallback: i64) -> i64 {
+    if options.str(key) is .Some(value) { return std.num.parse_i64(value) ?? fallback }
+    options.int(key) ?? fallback
+}
+
+pub fn pair(block: prism.BlockNode) -> Option<([u8], [u8])> from { block } {
+    let params = block.parameters()?.as_block_parameters_node()?
+    let list = params.parameters()?
+    if !params.locals().is_empty() || list.requireds().len() != 2 || !rn.cops.util.block_argument.only_requireds(list) { return .None }
+    let a = list.requireds().at(0).as_required_parameter_node()?.name().as_slice()
+    let b = list.requireds().at(1).as_required_parameter_node()?.name().as_slice()
+    .Some((a, b))
+}
+
+pub fn pure(file: rn.cops.FileContext, receiver: prism.Node) -> bool {
+    for id in receiver.index()..receiver.end() {
+        let node = file.nodes().node(id)
+        match node.kind() {
+            .ConstantReadNode | .ConstantPathNode | .LocalVariableReadNode | .InstanceVariableReadNode | .GlobalVariableReadNode | .ClassVariableReadNode | .DefinedNode | .AssocNode | .StatementsNode | .ParenthesesNode | .EmbeddedStatementsNode | .EmbeddedVariableNode | .AndNode | .OrNode | .IfNode | .UnlessNode | .ElseNode => {}
+            _ => if !literal(node) || node.kind() == .RationalNode || node.kind() == .ImaginaryNode { return false }
+        }
+    }
+    true
+}
+
+pub fn regexp(node: prism.Node) -> bool { node.kind() == .RegularExpressionNode || node.kind() == .InterpolatedRegularExpressionNode }
+
+/// Enumerable.instance_methods plus :each, shared by CollectionLiteralInLoop and IoReadlines.
+pub fn enumerable_method(method: str) -> bool {
+    std.slice.any([
+        "all?", "any?", "chain", "chunk", "chunk_while", "collect",
+        "collect_concat", "compact", "count", "cycle", "detect", "drop",
+        "drop_while", "each", "each_cons", "each_entry", "each_slice", "each_with_index",
+        "each_with_object", "entries", "filter", "filter_map", "find", "find_all",
+        "find_index", "first", "flat_map", "grep", "grep_v", "group_by",
+        "include?", "inject", "lazy", "map", "max", "max_by",
+        "member?", "min", "min_by", "minmax", "minmax_by", "none?",
+        "one?", "partition", "reduce", "reject", "reverse_each", "select",
+        "slice_after", "slice_before", "slice_when", "sort", "sort_by", "sum",
+        "take", "take_while", "tally", "to_a", "to_h", "to_set",
+        "uniq", "zip"
+    ], { name => name == method })
+}
