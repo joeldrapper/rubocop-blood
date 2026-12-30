@@ -215,57 +215,29 @@ priv fn Tree.swap(tree: Tree, source: rn.source.SourceFile, first_comments: [Opt
 priv struct Association {
     file: view rn.cops.FileContext
     tree: view Tree
-    comments: Vec<(u64, u64)>
+    comments: Vec<rn.directives.comments.Comment>
     next: u64
     /// Where the first comment given to each node starts.
     first_comments: Vec<Option<u64>>
 }
 
 priv fn associate(file: rn.cops.FileContext, tree: Tree, program: Option<u64>) -> Vec<Option<u64>> needs { rx.Cache } {
-    let comments: Vec<(u64, u64)> = []
-    for comment in file.parse.comments() {
-        let location = comment.location()
-        comments.push((location.start(), location.end()))
-    }
-    let association = Association { file, tree, comments: move comments, next: 0, first_comments: Vec.filled(tree.nodes.len(), Option<u64>.None) }
-    association.skip_preamble()
+    let association = Association { file, tree, comments: rn.cops.mixins.comment_association.associable(file.parse), next: 0, first_comments: Vec.filled(tree.nodes.len(), Option<u64>.None) }
     if program is .Some(root) && tree.nodes[root].range.is_some() { association.visit(root) }
     association.first_comments
-}
-
-/// The shebang, magic and encoding comments belong to no node.
-priv fn Association.skip_preamble(mut association: Association) needs { rx.Cache } {
-    if association.text().starts_with("#!") { association.next += 1 }
-    // Parser's `MAGIC_COMMENT_RE` and `Buffer.ENCODING_RE`.
-    if association.matches("^#\\s*(-\\*-|)\\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\\1$$") { association.next += 1 }
-    if association.matches("[\\s#](en)?coding\\s*[:=]\\s*((utf8-mac)|([A-Za-z0-9_-]+?)(-unix|-dos|-mac)|([A-Za-z0-9_-]+))") { association.next += 1 }
-}
-
-/// The text of the next comment, or nothing.
-priv fn Association.text(association: Association) -> str {
-    if association.next >= association.comments.len() { return "" }
-    let (begin, end) = association.comments[association.next]
-    let text = association.file.source.raw[begin..end]
-    if text.ends_with(b"\r") { text = text[..text.len() - 1] }
-    std.text.from_utf8_lossy(text).clone()
-}
-
-priv fn Association.matches(association: Association, pattern: str) -> bool needs { rx.Cache } {
-    if association.next >= association.comments.len() { return false }
-    rs.res.unwrap(rx.compile(pattern, 0)).find(association.text()).is_some()
 }
 
 priv fn Association.line(association: Association, at: u64) -> u64 { association.file.source.line_index().line_of(at) }
 
 /// Gives the next comment to `node`.
 priv fn Association.take(mut association: Association, node: u64) {
-    if association.first_comments[node].is_none() { association.first_comments[node] = .Some(association.comments[association.next].0) }
+    if association.first_comments[node].is_none() { association.first_comments[node] = .Some(association.comments[association.next].begin) }
     association.next += 1
 }
 
 /// Gives `node` the comments that end by `limit`.
 priv fn Association.take_until(mut association: Association, node: u64, limit: u64) {
-    while association.next < association.comments.len() && association.comments[association.next].1 <= limit { association.take(node) }
+    while association.next < association.comments.len() && association.comments[association.next].end <= limit { association.take(node) }
 }
 
 priv fn Association.visit(mut association: Association, node: u64) {
@@ -273,7 +245,7 @@ priv fn Association.visit(mut association: Association, node: u64) {
     if !(association.tree.nodes[node].kind is .Begin) { association.take_until(node, begin) }
     if association.next >= association.comments.len() { return }
     let last = association.line(end)
-    if association.line(association.comments[association.next].0) > last && !association.tree.nodes[node].heredoc { return }
+    if association.line(association.comments[association.next].begin) > last && !association.tree.nodes[node].heredoc { return }
     let children: Vec<u64> = []
     for child in association.tree.nodes[node].children {
         if association.tree.nodes[child].range.is_some() { children.push(child) }
@@ -284,7 +256,7 @@ priv fn Association.visit(mut association: Association, node: u64) {
     for child in children { association.visit(child) }
     association.take_until(node, end)
     // Then those trailing on the last line.
-    while association.next < association.comments.len() && association.line(association.comments[association.next].0) == last {
+    while association.next < association.comments.len() && association.line(association.comments[association.next].begin) == last {
         association.take(node)
     }
 }
