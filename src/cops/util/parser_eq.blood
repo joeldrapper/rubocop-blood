@@ -60,14 +60,6 @@ pub struct ParserEq {
     /// after the node computed its cached `hash`, so such a node only groups
     /// with one whose content was the same both before and after the dedent.
     stale_heredoc_hash: bool
-    /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
-    /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
-    /// escape (`"\xE9"`) does not. Prism's values hold both as source bytes,
-    /// so a one-line `"..."`/`'...'` value is rebuilt from its source
-    /// re-encoded to UTF-8 (`"é" == "\\u{e9}"`, `"é" != "\xE9"`), and other
-    /// non-ASCII values whose source has an escape are compared by their
-    /// source text.
-    transcoded: bool
     /// A block reading `_1` is a `numblock` (Ruby 2.7 on); else it is a
     /// `block` with empty `(args)` and its `_1` a method call.
     numblock: bool
@@ -109,14 +101,12 @@ pub fn ParserEq.plain(src: [u8]) -> ParserEq {
         legacy_static_regexp: false,
         it_blocks: false,
         stale_heredoc_hash: false,
-        transcoded: false,
         numblock: true,
     }
 }
 
 /// Parser node `==` in `file`.
 pub fn ParserEq.for_file(file: rn.cops.FileContext) -> ParserEq {
-    let encoding = file.source.encoding()
     let whitequark = file.config.parser_engine() == "parser_whitequark"
     let target = file.config.target_ruby_version()
     ParserEq {
@@ -126,7 +116,6 @@ pub fn ParserEq.for_file(file: rn.cops.FileContext) -> ParserEq {
         legacy_static_regexp: whitequark && target < 3.3,
         it_blocks: parser_it_blocks(file.config),
         stale_heredoc_hash: false,
-        transcoded: !encoding.is_binary() && encoding.name != "UTF-8",
         numblock: target >= 2.7,
     }
 }
@@ -164,7 +153,7 @@ priv fn ParserEq.equals_else(eq: ParserEq, node: prism.Node, subsequent: Option<
 /// The serialization, for `eql?`/`hash` grouping.
 pub fn ParserEq.sexp(eq: ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
     let w = Writer.new(eq)
-    w.node(node)
+    w.node(node.in_buffer())
     move w.out
 }
 
@@ -177,8 +166,8 @@ pub fn ParserEq.sexp(eq: ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.
 pub fn ParserEq.equal(eq: ParserEq, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } {
     let x = Writer.comparing(eq)
     let y = Writer.comparing(eq)
-    x.child(a)
-    y.child(b)
+    x.child(a.in_buffer())
+    y.child(b.in_buffer())
     x.wrote_equal(y)
 }
 
@@ -186,8 +175,8 @@ pub fn ParserEq.equal(eq: ParserEq, a: prism.Node, b: prism.Node) -> bool needs 
 pub fn ParserEq.equals_body(eq: ParserEq, node: prism.Node, body: prism.Node) -> bool needs { std.sys.Env } {
     let x = Writer.comparing(eq)
     let y = Writer.comparing(eq)
-    x.child(node)
-    y.body(.Some(body))
+    x.child(node.in_buffer())
+    y.body(.Some(body.in_buffer()))
     x.wrote_equal(y)
 }
 
@@ -195,13 +184,14 @@ pub fn ParserEq.equals_body(eq: ParserEq, node: prism.Node, body: prism.Node) ->
 /// block, branch or clause.
 pub fn ParserEq.body_sexp(eq: ParserEq, body: Option<prism.Node>) -> Vec<u8> needs { std.sys.Env } {
     let w = Writer.new(eq)
-    w.body(body)
+    w.body(in_buffer(body))
     w.out[1..].to_vec()
 }
 
 /// A Parser assignment target (`for` variable, multiple assignment,
 /// `rescue => x`): `(lvasgn :a)`, `(mlhs ...)`, ...
 pub fn ParserEq.target_sexp(eq: ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
+    let node = node.in_buffer()
     let w = Writer.new(eq)
     if w.target(node) is .None {
         w.out.clear()
@@ -219,6 +209,7 @@ pub fn ParserEq.block_params(eq: ParserEq, params: Option<prism.Node>) -> BlockP
         .Itblock => .It
         .Numblock => .Num(highest_numbered(params))
         .Block => {
+            let params = in_buffer(params)
             let w = Writer.new(eq)
             if w.block_args(params) is .None {
                 w.out.clear()
@@ -229,6 +220,8 @@ pub fn ParserEq.block_params(eq: ParserEq, params: Option<prism.Node>) -> BlockP
         }
     }
 }
+
+priv fn in_buffer(node: Option<prism.Node>) -> Option<prism.Node> { .Some(node?.in_buffer()) }
 
 /// The type of a block with these parameters.
 priv fn ParserEq.block_kind(eq: ParserEq, params: Option<prism.Node>) -> rn.shapes.BlockKind {
@@ -292,8 +285,6 @@ struct Mark {
 struct Writer {
     eq: ParserEq
     out: Vec<u8>
-    /// The encoding of a `transcoded` source.
-    encoding: Option<rn.source.encodings.Encoding>
     /// Whether to put imaginary literals in `imaginary` instead of `out`, for
     /// [Writer.wrote_equal].
     apart: bool
@@ -305,9 +296,7 @@ struct Writer {
 }
 
 priv fn Writer.new(eq: ParserEq) -> Writer needs { std.sys.Env } {
-    let encoding: Option<rn.source.encodings.Encoding> = .None
-    if eq.transcoded && rn.source.encodings.recognize_encoding(eq.src) is .Ok(found) { encoding = found.clone() }
-    Writer { eq, out: [], encoding: move encoding, apart: false, imaginary: [], sign: .None, delimiter: '/' }
+    Writer { eq, out: [], apart: false, imaginary: [], sign: .None, delimiter: '/' }
 }
 
 priv fn Writer.comparing(eq: ParserEq) -> Writer needs { std.sys.Env } {
@@ -1525,7 +1514,7 @@ priv fn Writer.string(mut w: Writer, node: prism.StringNode) {
         w.out.push_str("(dstr)")
         return
     }
-    if !has(content, '\n') && !w.is_reencoded(value) {
+    if !has(content, '\n') {
         w.leaf("(str", value)
         w.close()
         return
@@ -1555,7 +1544,8 @@ priv fn Writer.symbol(mut w: Writer, node: prism.SymbolNode) {
         }
         w.out.truncate(start)
     }
-    w.sym(content, node.unescaped(), kind)
+    w.leaf("(sym", node.unescaped())
+    w.close()
 }
 
 /// How a quoted symbol or label splits; `None` for a bare one.
@@ -1568,79 +1558,15 @@ priv fn symbol_kind(node: prism.SymbolNode) -> Option<Literal> {
     if closing.starts_with(b"'") && node.opening_loc().is_none() { .Some(.Plain) } else { .None }
 }
 
-/// A `sym`, whose value in a transcoded file is as for strings (see
-/// [Writer.strs]).
-priv fn Writer.sym(mut w: Writer, content: [u8], value: [u8], kind: Option<Literal>) {
-    if !w.is_reencoded(value) {
-        w.leaf("(sym", value)
-    } else if kind is .Some(kind) && w.reencoded(content, kind) is .Some(text) {
-        w.leaf("(sym", text)
-    } else if !has(content, '\\') && w.to_utf8(value) is .Some(text) {
-        w.leaf("(sym", text)
-    } else {
-        w.leaf("(sym?raw", content)
-        w.bytes(value)
-    }
+priv fn Writer.str_node(mut w: Writer, value: [u8]) {
+    w.leaf(" (str", value)
     w.close()
-}
-
-/// Whether Parser sees other bytes than Prism for this value.
-priv fn Writer.is_reencoded(w: Writer, value: [u8]) -> bool { w.eq.transcoded && !std.bytes.is_ascii(value) }
-
-priv fn Writer.to_utf8(w: Writer, text: [u8]) -> Option<Vec<u8>> {
-    let .Some(encoding) = w.encoding else { return .None }
-    encoding.to_utf8(text)
-}
-
-/// Parser's value of a one-line `"..."` or `'...'` literal in a
-/// transcoded file: its source re-encoded to UTF-8, then unescaped.
-priv fn Writer.reencoded(w: Writer, content: [u8], kind: Literal) -> Option<Vec<u8>> {
-    if has(content, '\n') { return .None }
-    match kind {
-        .Interpolating => {
-            // `unescape_string` drops the meta/control flag of a simple escape
-            // (`"\M-\n"`), so those keep the source-text comparison.
-            for i in 1..content.len() {
-                if content[i - 1] == '\\' && (content[i] == 'M' || content[i] == 'C' || content[i] == 'c') { return .None }
-            }
-            .Some(rn.tokens.unescape_string(w.to_utf8(content)?, b"\""))
-        }
-        // `%q` may escape its own delimiter, which `'` doesn't know.
-        .Plain => if has(content, '\\') { .None } else { w.to_utf8(content) }
-        .Squiggly | .Regexp => .None
-    }
 }
 
 /// The `str` children for a literal's source and value, one per source line;
 /// returns how many.
 priv fn Writer.strs(mut w: Writer, content: [u8], value: [u8], kind: Literal) -> u64 {
     if kind == .Regexp && content.is_empty() { return 0 }
-    if !w.is_reencoded(value) { return w.lines(content, value, kind) }
-    // A one-line string gets the value Parser reads from the re-encoded
-    // source, as does one without escapes (whose value is its source). Others
-    // keep comparing their source text, under a type of their own so it can't
-    // match a re-encoded value (and with their value, which tells `%q(\))`
-    // from `'\)'`).
-    if w.reencoded(content, kind) is .Some(text) {
-        w.str_node(text)
-        return 1
-    }
-    if kind != .Regexp && !has(content, '\\') && w.to_utf8(content) is .Some(source) && w.to_utf8(value) is .Some(text) {
-        return w.lines(source, text, kind)
-    }
-    w.leaf(" (str?raw", content)
-    w.bytes(value)
-    w.close()
-    1
-}
-
-priv fn Writer.str_node(mut w: Writer, value: [u8]) {
-    w.leaf(" (str", value)
-    w.close()
-}
-
-/// [Writer.strs] for a value Parser sees as it is.
-priv fn Writer.lines(mut w: Writer, content: [u8], value: [u8], kind: Literal) -> u64 {
     if kind == .Squiggly { return w.squiggly_lines(content, value) }
     let cuts = line_cuts(content, kind)
     if cuts.is_empty() {
@@ -1840,35 +1766,8 @@ priv fn Writer.regopt(mut w: Writer, closing: [u8]) {
 
 priv fn Writer.array(mut w: Writer, node: prism.ArrayNode) {
     w.open("array")
-    let elements = node.elements()
-    let opening = opening_of(node.opening_loc())
-    if w.eq.transcoded && opening.starts_with(b"%") {
-        for i in 0..elements.len() { w.word(elements.at(i), opening) }
-    } else {
-        w.children(elements)
-    }
-}
-
-/// An element of a `%` array in a transcoded file. A `%w` or `%i` one has no
-/// opening of its own, so its escapes would read as those of a `"..."`: a
-/// non-ASCII string with an escape keeps comparing its source text. A `%I`
-/// element interpolates like a `:"..."`.
-priv fn Writer.word(mut w: Writer, element: prism.Node, opening: [u8]) {
-    if element.as_string_node() is .Some(word) && (opening.starts_with(b"%w") || opening.starts_with(b"%i")) {
-        let content = word.content_loc().as_slice()
-        if !std.bytes.is_ascii(word.unescaped()) && has(content, '\\') {
-            w.leaf(" (str?raw", content)
-            w.bytes(word.unescaped())
-            w.close()
-            return
-        }
-    }
-    if element.as_symbol_node() is .Some(word) && opening.starts_with(b"%I") {
-        w.out.push(' ')
-        w.sym(word.content_loc().as_slice(), word.unescaped(), .Some(.Interpolating))
-        return
-    }
-    w.child(element)
+    w.children(node.elements())
+    w.close()
 }
 
 priv fn is_numeric(node: prism.Node) -> bool {
