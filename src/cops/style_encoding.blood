@@ -2,282 +2,63 @@ namespace rn.cops.style_encoding
 
 pub const COP_NAME: str = "Style/Encoding"
 
-pub const MSG: str = "Unnecessary utf-8 encoding comment."
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEncoding), notes: "line-based; private port of MagicComment (Emacs/Vim/simple); 0 diffs: spec corpus, src+default repos, ISO-8859-1/Shift_JIS/binary LF+CRLF fixtures (-A byte-identical), difftest -a/-A repos and -A specs; no options" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct Encoding {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleEncoding(Box.new(Configured {})))
 }
-
-pub fn Encoding.name(self_: Encoding) -> str from {} { COP_NAME }
-
-pub fn Encoding.configure(self_: Encoding, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.StyleEncoding(Box.new(Configured {})))
-}
-
-pub fn Encoding.native_autocorrect(self_: Encoding) -> bool { true }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } { check(file.source) }
-
-pub fn check(source: rn.source.SourceFile) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let raw = source.raw
-    if raw.is_empty() { return Vec.new() }
-    let index = source.line_index()
-    let binary = source.encoding().is_binary()
-    let offenses: Vec<rn.offense.Offense> = Vec.new()
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let source = file.source
+    let is_binary = source.encoding().is_binary()
+    let offenses: Vec<rn.offense.Offense> = []
     for line0 in 0..source.line_count() {
-        let text = line(source, binary, line0)
+        let text = if is_binary { rn.cops.util.magic_comment.binary_text(source.line_bytes(line0)) } else { source.line_text(line0) }
         if text.starts_with("#!") { continue }
-        let comment = MagicComment.parse(text)
+        let comment = rn.cops.util.magic_comment.MagicComment.parse(text)
         if !comment.valid() { break }
-        let .Some(encoding) = comment.encoding() else { continue }
-        if !rs.text.eq_ignore_ascii_case(encoding, "utf-8") { continue }
-        let (begin, end) = buffer_line_range(raw, index, line0)
-        let replacement = comment.without_encoding()
-        let edit: rn.offense.Edit = if replacement.is_empty() {
-            rn.offense.Edit { begin, end: space_and_newlines_after(raw, end), replacement: Vec.new(), replacement_json: Option<rn.offense.ReplacementJson>.None }
-        } else {
-            rn.offense.Edit { begin, end, replacement: if binary { from_binary_text(replacement) } else { std.bytes.of_str(replacement) }, replacement_json: Option<rn.offense.ReplacementJson>.None }
-        }
-        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, edits: [edit], ..rn.offense.Offense.default() })
-    }
-    offenses
-}
-
-/// `processed_source.lines[line0]` as text to match upstream's regexps on.
-/// A binary (ASCII-8BIT) line keeps its bytes: each byte above 0x7F becomes
-/// a private-use character, which, like the byte in Ruby, is no letter,
-/// digit or space and has no case ([`from_binary_text`] maps it back).
-pub fn line(source: rn.source.SourceFile, binary: bool, line0: u64) -> str {
-    if !binary { return source.line_text(line0).clone() }
-    ({
-        let o1_ = ""
-        for b in source.line_bytes(line0) {
-            let x0_ = ({
-                if b < 0x80 { b.to_u32() } else { rs.opt.unwrap(rs.char.from_u32(0xE000 + b.to_u32())) }
-            })
-            o1_.push_scalar(x0_)
-        }
-        o1_
-    })
-}
-
-/// The bytes of a text made by [`line`] for a binary source.
-pub fn from_binary_text(s: str) -> Vec<u8> {
-    ({
-        let o3_: Vec<u8> = []
-        for c in rs.text.chars(s) {
-            let x2_ = ({
-                if c < 0x80 { c.to_u8() } else { (c - 0xE000).to_u8() }
-            })
-            o3_.push(x2_)
-        }
-        o3_
-    })
-}
-
-/// `Buffer#line_range` of the 0-based `line0`, in raw bytes: the line up to
-/// its LF, which in the buffer stands for a whole CRLF (so the range ends
-/// before that CR, and only that one).
-pub fn buffer_line_range(raw: [u8], index: rn.source.LineIndex, line0: u64) -> (u64, u64) {
-    let begin = index.line_start(line0)
-    let end = if line0 + 1 < index.line_count() {
-        let lf = index.line_start(line0 + 1) - 1
-        if lf > begin && raw[lf - 1] == '\r' { lf - 1 } else { lf }
-    } else { raw.len() }
-    (begin, end)
-}
-
-/// The end of `range_with_surrounding_space(range, side: :right)` (default
-/// `newlines: true`, no whitespace or continuations) for a range ending at
-/// `pos`: past spaces and tabs, then past every newline (an LF, or a CRLF,
-/// which is one LF in the buffer).
-pub fn space_and_newlines_after(raw: [u8], pos: u64) -> u64 {
-    let pos = pos
-    while match (rs.seq.get(raw, pos)) {
-        .Some(' ' | '\t') => true
-        _ => false
-    } { pos += 1 }
-    loop {
-        match rs.seq.get(raw, pos) {
-            .Some('\n') => { pos += 1 }
-            .Some('\r') if rs.seq.get(raw, pos + 1) == Option.Some('\n') => { pos += 2 }
-            _ => break
+        if comment.encoding() is .Some(encoding) && encoding.eq_ignore_ascii_case("utf-8") {
+            let begin = source.line_index().line_start(line0)
+            let end = rn.cops.util.line_end_of(source.raw, begin)
+            let rest = without_encoding(comment, text)
+            let edit = if rest.is_empty() {
+                rn.offense.Edit.remove(begin, rn.cops.util.range_help.space_right(source.raw, end, true))
+            } else {
+                rn.offense.Edit.replace(begin, end, if is_binary { rn.cops.util.magic_comment.binary_bytes(rest) } else { std.bytes.of_str(rest) })
+            }
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Unnecessary utf-8 encoding comment.", begin, end).corrected_by([move edit]))
         }
     }
-    pos
+    move offenses
 }
 
-
-@derive(Copy, Eq)
-pub enum Flavour {
-    Emacs
-    Vim
-    Simple
-}
-
-@derive(Copy)
-pub struct MagicComment {
-    comment: view str
-    flavour: Flavour
-}
-
-/// `MagicComment.parse`.
-pub fn MagicComment.parse(comment: str) -> MagicComment needs { rx.Cache } {
-    let flavour = if emacs_re().find(comment).is_some() { Flavour.Emacs } else if vim_re().find(comment).is_some() { Flavour.Vim } else { Flavour.Simple }
-    MagicComment { comment, flavour }
-}
-
-/// `MagicComment#valid?`.
-pub fn MagicComment.valid(self_: MagicComment) -> bool needs { rx.Cache } { self_.comment.starts_with("#") && self_.any() }
-
-/// `MagicComment#any?`.
-pub fn MagicComment.any(self_: MagicComment) -> bool needs { rx.Cache } {
-    match self_.flavour {
-        Flavour.Emacs => {
-            let tokens = self_.tokens()
-            ({
-                let o5_ = false
-                for x4_ in [emacs_encoding(), emacs_frozen(), emacs_warn_indent(), emacs_shareable()] {
-                    let re = x4_
-                    if (editor_match(tokens, re).is_some()) {
-                        o5_ = true
-                        break
-                    }
-                }
-                o5_
-            })
+/// `MagicComment#without(:encoding)`: what remains of the comment.
+priv fn without_encoding(comment: rn.cops.util.magic_comment.MagicComment, text: str) -> str {
+    match comment.format() {
+        .Simple => if starts_with_encoding(text) { "" } else { text.clone() }
+        .Emacs => {
+            let rest = [t.clone() for t in comment.tokens if !t.starts_with("coding") && !t.starts_with("encoding")]
+            if rest.is_empty() { "" } else { "# -*- ${std.text.join(rest, ";")} -*-" }
         }
-        Flavour.Vim => self_.encoding().is_some()
-        Flavour.Simple => {
-            let c = self_.comment
-            extract(simple_frozen(), c).is_some() || self_.encoding().is_some() || (match extract(simple_rbs_inline(), c) { .Some(v) => v == "enabled" || v == "disabled", .None => false }) || extract(simple_warn_indent(), c).is_some() || extract(simple_shareable(), c).is_some() || extract(simple_typed(), c).is_some()
+        .Vim => {
+            let rest = [t.clone() for t in comment.tokens if !t.starts_with("fileencoding")]
+            if rest.is_empty() { "" } else { "# vim: ${std.text.join(rest, ", ")}" }
         }
     }
 }
 
-/// `MagicComment#encoding` (Emacs and Vim values come downcased, which
-/// does not matter for the ASCII case-insensitive `utf-8` test).
-pub fn MagicComment.encoding(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    match self_.flavour {
-        Flavour.Emacs => editor_match(self_.tokens(), emacs_encoding())
-        Flavour.Vim => {
-            let tokens = self_.tokens()
-            if tokens.len() > 1 { editor_match(tokens, vim_encoding()) } else { .None }
-        }
-        Flavour.Simple => match extract(simple_encoding(), self_.comment) {
-            .Some(found) => .Some(found)
-            .None => .None
-        }
-    }
+/// `/\A#\s*(?:en)?coding/i`
+priv fn starts_with_encoding(text: str) -> bool {
+    let bytes: [u8] = text
+    if !bytes.starts_with(b"#") { return false }
+    let at: u64 = 1
+    while at < bytes.len() && rn.cops.util.is_space(bytes[at]) { at += 1 }
+    let end = bytes.len()
+    (end - at >= 6 && std.bytes.eq_ignore_ascii_case(bytes, at, at + 6, "coding")) || (end - at >= 8 && std.bytes.eq_ignore_ascii_case(bytes, at, at + 8, "encoding"))
 }
-
-/// `MagicComment#without(:encoding)`.
-pub fn MagicComment.without_encoding(self_: MagicComment) -> str needs { rx.Cache } {
-    match self_.flavour {
-        Flavour.Simple => {
-            if simple_without().find(self_.comment).is_some() { "" } else { self_.comment.to_owned() }
-        }
-        Flavour.Emacs | Flavour.Vim => {
-            let keyword = if self_.flavour == Flavour.Emacs { emacs_keyword() } else { vim_keyword() }
-            let remaining: Vec<str> = ({
-                let o7_: Vec<str> = []
-                for q8_ in self_.tokens() {
-                    let t = q8_
-                    if !(keyword.find(t).is_none()) { continue }
-                    o7_.push(q8_.clone())
-                }
-                o7_
-            })
-            if remaining.is_empty() { "" } else if self_.flavour == Flavour.Emacs { "# -*- ${rs.seq.join(remaining, ";")} -*-" } else { "# vim: ${rs.seq.join(remaining, ", ")}" }
-        }
-    }
-}
-
-/// `EditorComment#tokens`: the editor comment's payload split on the
-/// separator (Ruby's `String#split`, which drops trailing empty
-/// strings), each `strip`ped.
-pub fn MagicComment.tokens(self_: MagicComment) -> Vec<str> needs { rx.Cache } {
-    let (re, sep) = match self_.flavour {
-        Flavour.Emacs => (emacs_re(), ";")
-        Flavour.Vim => (vim_re(), ", ")
-        Flavour.Simple => rs.panic<(rx.Regex, str)>("simple comments have no tokens")
-    }
-    let .Some(payload) = extract(re, self_.comment) else { return Vec.new() }
-    let parts: Vec<str> = ({
-        let o10_: Vec<str> = []
-        for x9_ in rs.text.split(payload, sep) { o10_.push(x9_.to_owned()) }
-        o10_
-    })
-    while parts.len() > 0 && parts[parts.len() - 1].is_empty() { let _ = parts.try_pop() }
-    ({
-        let o12_: Vec<str> = []
-        for x13_ in parts {
-            let x11_ = ruby_strip(x13_).to_owned()
-            o12_.push(x11_)
-        }
-        o12_
-    })
-}
-
-/// Ruby's `String#strip`: whitespace and NUL at both ends.
-pub fn ruby_strip(s: str) -> view str {
-    rs.text.trim_matches_by(s, { c => match c {
-        '\0' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ' => true
-        _ => false
-    } })
-}
-
-/// `@comment[pattern, :token]`: every pattern here has exactly one group,
-/// the named `token` (Ruby leaves unnamed groups uncaptured next to it).
-pub fn extract(re: rx.Regex, s: str) -> Option<str> needs { rx.Cache } {
-    let caps = (match re.captures(s) { .Some(t14_) => t14_, .None => return .None })
-    let (b, e) = (match caps.pos(1) { .Some(t15_) => t15_, .None => return .None })
-    .Some("${s[b..e]}")
-}
-
-/// `EditorComment#match`: the value of the first token matching `re`.
-pub fn editor_match(tokens: [str], re: rx.Regex) -> Option<str> needs { rx.Cache } {
-    ({
-        let o17_: Option<str> = .None
-        for x16_ in tokens {
-            let t = x16_
-            if extract(re, t) is .Some(found) { o17_ = .Some(found) }
-            if o17_.is_some() { break }
-        }
-        o17_
-    })
-}
-
-// Each pattern is compiled once per process: `rx.compile` caches by source.
-pub fn emacs_re() -> rx.Regex from {} needs { rx.Cache } { res_re("-\\*-(?<token>.+)-\\*-", false) }
-pub fn vim_re() -> rx.Regex from {} needs { rx.Cache } { res_re("#\\s*vim:\\s*(?<token>.+)", false) }
-pub fn emacs_encoding() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A(?:en)?coding\\s*:\\s*(?<token>[[:alnum:]\\-_]+)\\z", false) }
-pub fn emacs_frozen() -> rx.Regex from {} needs { rx.Cache } { res_re("\\Afrozen[_-]string[_-]literal\\s*:\\s*(?<token>[[:alnum:]\\-_]+)\\z", false) }
-pub fn emacs_warn_indent() -> rx.Regex from {} needs { rx.Cache } { res_re("\\Awarn[_-]indent\\s*:\\s*(?<token>[[:alnum:]\\-_]+)\\z", false) }
-pub fn emacs_shareable() -> rx.Regex from {} needs { rx.Cache } { res_re("\\Ashareable[_-]constant[_-]value\\s*:\\s*(?<token>[[:alnum:]\\-_]+)\\z", false) }
-pub fn vim_encoding() -> rx.Regex from {} needs { rx.Cache } { res_re("\\Afileencoding\\s*=\\s*(?<token>[[:alnum:]\\-_]+)\\z", false) }
-pub fn emacs_keyword() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A(?:en)?coding", false) }
-pub fn vim_keyword() -> rx.Regex from {} needs { rx.Cache } { res_re("\\Afileencoding", false) }
-pub fn simple_encoding() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A\\s*\\#\\s*(frozen_string_literal:\\s*(true|false))?\\s*(?:en)?coding: ((?<token>[[:alnum:]\\-_]+))", true) }
-pub fn simple_frozen() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A\\s*#\\s*frozen[_-]string[_-]literal:\\s*(?<token>[[:alnum:]\\-_]+)\\s*\\z", true) }
-pub fn simple_rbs_inline() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A\\s*#\\s*rbs_inline:\\s*(?<token>[[:alnum:]\\-_]+)\\s*\\z", true) }
-pub fn simple_warn_indent() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A\\s*#\\s*warn[_-]indent:\\s*(?<token>[[:alnum:]\\-_]+)\\s*\\z", true) }
-pub fn simple_shareable() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A\\s*#\\s*shareable[_-]constant[_-]value:\\s*(?<token>[[:alnum:]\\-_]+)\\s*\\z", true) }
-pub fn simple_typed() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A\\s*#\\s*typed:\\s*(?<token>[[:alnum:]\\-_]+)\\s*\\z", true) }
-pub fn simple_without() -> rx.Regex from {} needs { rx.Cache } { res_re("\\A#\\s*(?:en)?coding", true) }
-
-pub fn res_re(src: str, icase: bool) -> rx.Regex needs { rx.Cache } {
-    rs.res.unwrap(rx.compile(src, (if icase { 1i64 } else { 0i64 })))
-}
-

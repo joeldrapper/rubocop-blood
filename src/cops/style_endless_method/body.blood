@@ -1,0 +1,233 @@
+/// RuboCop's `EndlessMethodBody`: whether a body can follow the `=` of an
+/// endless method.
+namespace rn.cops.style_endless_method.body
+
+/// The body of a method that is one node.
+pub fn only_statement(def: prism.DefNode) -> Option<prism.Node> {
+    let statements = def.body()?.as_statements_node()?.body()
+    if statements.len() == 1 { statements.first() } else { .None }
+}
+
+/// `use_heredoc?`
+pub fn uses_heredoc(def: prism.DefNode) -> bool {
+    let .Some(body) = def.body() else { return false }
+    for at in body.index()..body.end() {
+        if is_heredoc(body.t.at(at)) { return true }
+    }
+    false
+}
+
+priv fn is_heredoc(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode => node.as_string_node() is .Some(string) && string.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<")
+        .InterpolatedStringNode => node.as_interpolated_string_node() is .Some(string) && string.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<")
+        .XStringNode => node.as_x_string_node() is .Some(command) && command.opening_loc().as_slice().starts_with(b"<<")
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node() is .Some(command) && command.opening_loc().as_slice().starts_with(b"<<")
+        _ => false
+    }
+}
+
+// ---- where the method is ----
+
+/// Where a method is defined, as far as that decides what it may look like.
+@derive(Copy)
+pub struct Place {
+    /// `command_position?`: whether a command call can follow the `=` here.
+    is_command_position: bool
+    /// `argument_receiving_call`: the call that the method is an argument of.
+    receiver: Option<ReceivingCall>
+    /// `ambiguous_when_made_endless?`: what follows the method would become part
+    /// of its body.
+    is_ambiguous: bool
+}
+
+@derive(Copy)
+struct ReceivingCall {
+    has_parens: bool
+    has_one_argument: bool
+}
+
+pub fn Place.of(nodes: rn.cops.nodes.NodeIndex, def: prism.DefNode) -> Place {
+    let place = Place { is_command_position: true, receiver: .None, is_ambiguous: false }
+    let .Some(parent) = nodes.parent_node(def.as_node().index()) else { return place }
+    if parent.as_statements_node() is .Some(statements) {
+        if statements.body().len() > 1 { return place }
+        let .Some(owner) = nodes.parent_node(parent.index()) else { return place }
+        place.is_command_position = holds_statements(nodes, owner)
+        place.is_ambiguous = is_ambiguous_operation(owner)
+    } else if parent.as_arguments_node() is .Some(arguments) {
+        place.is_command_position = false
+        // `/(?<name>..)/ =~ def ..` is no call in Parser.
+        if nodes.parent_node(parent.index()) is .Some(owner) && owner.as_call_node() is .Some(call) && !(nodes.parent_node(owner.index()) is .Some(outer) && outer.kind() == .MatchWriteNode) {
+            // A setter is an `assignment?`, but still receives an argument.
+            place.is_command_position = call.equal_loc().is_some()
+            let block_passes: u64 = if passes_block(call.block()) { 1 } else { 0 }
+            place.receiver = .Some(ReceivingCall { has_parens: has_parens(call), has_one_argument: arguments.arguments().len() + block_passes == 1 })
+        }
+    } else {
+        place.is_command_position = match parent.kind() {
+            .ParenthesesNode | .RescueModifierNode | .BeginNode | .EnsureNode | .RescueNode => true
+            .MultiWriteNode => false
+            _ => is_assignment(parent)
+        }
+        place.is_ambiguous = is_ambiguous_operation(parent)
+    }
+    place
+}
+
+/// Whether the only statement in `owner` stands where any statement could.
+priv fn holds_statements(nodes: rn.cops.nodes.NodeIndex, owner: prism.Node) -> bool {
+    match owner.kind() {
+        .ProgramNode | .ParenthesesNode | .EmbeddedStatementsNode | .ClassNode | .ModuleNode | .SingletonClassNode | .BlockNode | .LambdaNode => true
+        .BeginNode | .RescueNode | .EnsureNode | .UnlessNode | .WhenNode | .InNode | .WhileNode | .UntilNode | .ForNode => true
+        .IfNode => !is_ternary(owner)
+        .ElseNode => nodes.parent_node(owner.index()) is .Some(branch) && !is_ternary(branch)
+        _ => false
+    }
+}
+
+priv fn is_ternary(node: prism.Node) -> bool { node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_none() }
+
+/// `ambiguous_enclosing_operation?` of the method's parent. The pattern asks that
+/// the parent has a method for its `if` or `unless` branch, the left side of its
+/// `and` or `or`, or its `while` or `until` body, which need not be this one:
+/// one in a modifier's condition, or on the right of `and`, counts too.
+priv fn is_ambiguous_operation(node: prism.Node) -> bool {
+    match node.kind() {
+        // A modifier has no `else`.
+        .IfNode => node.as_if_node() is .Some(n) && n.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"if" && n.end_keyword_loc().is_none() && is_def(n.statements())
+        .UnlessNode => node.as_unless_node() is .Some(n) && n.end_keyword_loc().is_none() && is_def(n.statements())
+        .WhileNode => node.as_while_node() is .Some(n) && !n.is_begin_modifier() && n.end_keyword_loc().is_none() && is_def(n.statements())
+        .UntilNode => node.as_until_node() is .Some(n) && !n.is_begin_modifier() && n.end_keyword_loc().is_none() && is_def(n.statements())
+        .AndNode => node.as_and_node() is .Some(n) && n.left().kind() == .DefNode
+        .OrNode => node.as_or_node() is .Some(n) && n.left().kind() == .DefNode
+        _ => false
+    }
+}
+
+priv fn is_def(statements: Option<prism.StatementsNode>) -> bool {
+    let .Some(statements) = statements else { return false }
+    statements.body().len() == 1 && statements.body().at(0).kind() == .DefNode
+}
+
+// ---- what the body is ----
+
+/// `endless_method_body?`
+pub fn is_allowed(body: prism.Node, place: Place, ruby: f64) -> bool {
+    if body.kind() is .ParenthesesNode | .BeginNode | .RescueModifierNode | .MultiWriteNode { return false }
+    if has_low_precedence(body) || ends_with_omission(body) { return false }
+    if is_assignment(body) {
+        let value = assigned_value(body)
+        if is_command_call(value) || (value.as_array_node() is .Some(array) && array.opening_loc().is_none()) { return false }
+    }
+    // `command_disallowed_in_endless_body?`
+    if is_command_call(body) && !place.is_command_position {
+        let .Some(call) = place.receiver else { return false }
+        if ruby < 4.0 || !call.has_one_argument { return false }
+    }
+    // `body_disallowed_outside_statement?`
+    if body.as_def_node() is .Some(inner) && inner.end_keyword_loc().is_none() && only_statement(inner) is .Some(statement) && is_command_call(statement) { return false }
+    if is_negated_command_call(body) { return false }
+    let is_command_argument = place.receiver is .Some(call) && !call.has_parens
+    for at in body.index()..body.end() {
+        let node = body.t.at(at)
+        if has_do_end_block(node) && (is_command_argument || is_command_call(node)) { return false }
+    }
+    true
+}
+
+/// `low_precedence_body?`
+priv fn has_low_precedence(body: prism.Node) -> bool {
+    match body.kind() {
+        .MatchPredicateNode | .MatchRequiredNode => true
+        .AndNode => body.as_and_node() is .Some(n) && n.operator_loc().as_slice() == b"and"
+        .OrNode => body.as_or_node() is .Some(n) && n.operator_loc().as_slice() == b"or"
+        .IfNode => body.as_if_node() is .Some(n) && n.if_keyword_loc().is_some() && n.end_keyword_loc().is_none()
+        .UnlessNode => body.as_unless_node() is .Some(n) && n.end_keyword_loc().is_none()
+        .WhileNode => body.as_while_node() is .Some(n) && (n.is_begin_modifier() || n.end_keyword_loc().is_none())
+        .UntilNode => body.as_until_node() is .Some(n) && (n.is_begin_modifier() || n.end_keyword_loc().is_none())
+        _ => false
+    }
+}
+
+/// `ends_with_omitted_hash_value?` (`foo a:`) or `ends_with_anonymous_argument?`
+/// (`foo *`).
+priv fn ends_with_omission(body: prism.Node) -> bool {
+    let end = body.location().end()
+    for at in body.index()..body.end() {
+        let node = body.t.at(at)
+        if omits_value(node) && node.location().end() == end { return true }
+    }
+    false
+}
+
+priv fn omits_value(node: prism.Node) -> bool {
+    match node.kind() {
+        .AssocNode => node.as_assoc_node() is .Some(pair) && pair.value().kind() == .ImplicitNode
+        .SplatNode => node.as_splat_node() is .Some(splat) && splat.expression().is_none()
+        .AssocSplatNode => node.as_assoc_splat_node() is .Some(splat) && splat.value().is_none()
+        .BlockArgumentNode => node.as_block_argument_node() is .Some(block) && block.expression().is_none()
+        _ => false
+    }
+}
+
+/// `assignment?`, which a setter is too.
+priv fn is_assignment(node: prism.Node) -> bool { value_of(node).is_some() }
+
+/// `node.children.last` of an assignment.
+priv fn value_of(node: prism.Node) -> Option<prism.Node> {
+    let call = node.as_call_node()
+    if call is .Some(setter) {
+        setter.equal_loc()?
+        return setter.arguments()?.arguments().last()
+    }
+    rn.cops.util.assignment.value(node)
+}
+
+/// `assigned_value`: what `a = b = value rescue other` assigns.
+priv fn assigned_value(node: prism.Node) -> prism.Node {
+    let value = node
+    loop {
+        let next = if value.as_rescue_modifier_node() is .Some(modifier) { Option.Some(modifier.expression()) } else { value_of(value) }
+        let .Some(inner) = next else { return value }
+        value = inner
+    }
+}
+
+/// `command_call?`: arguments without parentheses.
+priv fn is_command_call(node: prism.Node) -> bool {
+    match node.kind() {
+        .ReturnNode => node.as_return_node() is .Some(jump) && jump.arguments().is_some()
+        .CallNode => node.as_call_node() is .Some(call) && (call.arguments().is_some() || passes_block(call.block())) && !has_parens(call) && call.equal_loc().is_none() && !rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+        .SuperNode => node.as_super_node() is .Some(call) && (call.arguments().is_some() || passes_block(call.block())) && call.rparen_loc().is_none()
+        .YieldNode => node.as_yield_node() is .Some(call) && call.arguments().is_some() && call.rparen_loc().is_none()
+        _ => false
+    }
+}
+
+priv fn passes_block(block: Option<prism.Node>) -> bool { block is .Some(node) && node.kind() == .BlockArgumentNode }
+
+/// `parenthesized?`
+priv fn has_parens(call: prism.CallNode) -> bool { call.closing_loc() is .Some(closing) && closing.as_slice() == b")" }
+
+/// `negated_command_call?`: `!foo bar`.
+priv fn is_negated_command_call(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"!" || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    call.message_loc() is .Some(selector) && selector.as_slice() == b"!" && call.receiver() is .Some(receiver) && is_command_call(receiver)
+}
+
+/// Whether the node is a call with a `do ... end` block. (A lambda literal is no
+/// call, so its block does not matter.)
+priv fn has_do_end_block(node: prism.Node) -> bool {
+    let block: Option<prism.BlockNode> = if node.as_call_node() is .Some(call) {
+        rn.shapes.literal_block(call)
+    } else if node.as_forwarding_super_node() is .Some(call) {
+        call.block()
+    } else if node.as_super_node() is .Some(call) && call.block() is .Some(argument) {
+        argument.as_block_node()
+    } else {
+        .None
+    }
+    block is .Some(found) && found.closing_loc().as_slice() == b"end"
+}

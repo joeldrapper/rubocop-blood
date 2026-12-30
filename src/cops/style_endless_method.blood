@@ -2,600 +2,239 @@ namespace rn.cops.style_endless_method
 
 pub const COP_NAME: str = "Style/EndlessMethod"
 
-pub const MSG: str = "Avoid endless method definitions."
-
-pub const MSG_MULTI_LINE: str = "Avoid endless method definitions with multiple lines."
-
-pub const MSG_REQUIRE_SINGLE: str = "Use endless method definitions for single line methods."
-
-pub const MSG_REQUIRE_ALWAYS: str = "Use endless method definitions."
-
-@derive(Copy)
-pub struct EndlessMethod {
-
-}
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEndlessMethod), notes: "zero diffs (12-05 recheck after the two-sided ambiguous_operation fix): copdiff spec corpus 29 groups + 5 repos src/default (79 offenses), spec suite 114, mini corpus -a/-A; repos -a/-A default and -a require_always/require_single_line/disallow; 191 adversarial files x 5 styles at 3.0/3.2/3.4 prism/3.4 whitequark (modifier if/unless/while/until, ternary, elsif, and/or/&&/||, nested defs, receivers, operators, heredocs, comments, CRLF, multibyte, binary), offenses and -a/-A" }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("allow_single_line") => .AllowSingleLine
+        .Some("allow_always") => .AllowAlways
+        .Some("disallow") => .Disallow
+        .Some("require_single_line") => .RequireSingleLine
+        .Some("require_always") => .RequireAlways
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    // `configured_indentation_width`
+    let width = integer(options.get("IndentationWidth"))?
+    if width.is_none() { width = shared_integer(config, "Layout/IndentationWidth", "Width")? }
+    let indentation_width = width ?? 2
+    if indentation_width < 0 { return .Err("unsupported indentation width ${indentation_width}") }
+    let tab_width = shared_integer(config, "Layout/IndentationStyle", "IndentationWidth")?
+    let max = shared_integer(config, "Layout/LineLength", "Max")?
+    let pads_parens = config.for_cop("Layout/SpaceInsideParens") is .Some(shared) && shared.enabled().truthy() && !(shared.str("EnforcedStyle") is .Some("no_space"))
+    .Ok(.StyleEndlessMethod(Box.new(Configured {
+        style,
+        indentation_width: indentation_width.to_u64(),
+        tab_width: tab_width ?? indentation_width,
+        max_line_length: if config.cop_enabled_in_config("Layout/LineLength") { .Some(max ?? 120) } else { .None },
+        pads_parens,
+        ruby: config.target_ruby_version(),
+    })))
+}
+
+priv fn shared_integer(config: rn.config.config.Config, cop: str, key: str) -> Result<Option<i64>, str> {
+    let .Some(shared) = config.for_cop(cop) else { return .Ok(.None) }
+    integer(shared.get(key))
+}
+
+/// An integer, or nothing for `nil` and `false`.
+priv fn integer(value: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
+    let .Some(value) = value else { return .Ok(.None) }
+    match value {
+        .Int(number) => .Ok(.Some(number))
+        _ => if value.truthy() { .Err("unsupported width ${value.inspect()}") } else { .Ok(.None) }
+    }
+}
+
 @derive(Copy, Eq)
-pub enum Style {
-    AllowSingleLine
-    AllowAlways
-    Disallow
-    RequireSingleLine
-    RequireAlways
-}
+enum Style { AllowSingleLine, AllowAlways, Disallow, RequireSingleLine, RequireAlways }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     style: Style
-    /// `configured_indentation_width`.
-    indent_width: i64
-    /// `max_line_length` when `Layout/LineLength` is enabled.
-    max_line_length: Option<i64>
-    /// `tab_indentation_width`.
+    indentation_width: u64
     tab_width: i64
-    /// `space_inside_parens?`.
-    space_inside_parens: bool
-    target_ruby: f64
+    /// `None` when `Layout/LineLength` is disabled.
+    max_line_length: Option<i64>
+    /// `space_inside_parens?`
+    pads_parens: bool
+    ruby: f64
 }
 
-/// A width setting that is either unset (`nil`/`false`) or an integer.
-pub fn opt_int(v: Option<view rn.config.value.Value>, what: str) -> Result<Option<i64>, str> {
-    match v {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(Option<i64>.None)
-        .Some(rn.config.value.Value.Int(i)) => .Ok(Option.Some(i))
-        .Some(v) => .Err("unsupported ${what} ${v.inspect()}")
-    }
-}
-
-pub fn EndlessMethod.name(self_: EndlessMethod) -> str from {} { COP_NAME }
-
-pub fn EndlessMethod.configure(self_: EndlessMethod, cc: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match cc.str("EnforcedStyle") {
-        .Some("allow_single_line") => Style.AllowSingleLine
-        .Some("allow_always") => Style.AllowAlways
-        .Some("disallow") => Style.Disallow
-        .Some("require_single_line") => Style.RequireSingleLine
-        .Some("require_always") => Style.RequireAlways
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
-    }
-    let indent_width = match (match opt_int(cc.get("IndentationWidth"), "IndentationWidth") { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) {
-        .Some(w) => w
-        .None => {
-            ((match other_int(config, "Layout/IndentationWidth", "Width", "Width") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) ?? 2)
-        }
-    }
-    if indent_width < 0 {
-        return .Err("unsupported indentation width ${indent_width}")
-    }
-    let tab_width = ((match other_int(config, "Layout/IndentationStyle", "IndentationWidth", "Layout/IndentationStyle IndentationWidth") { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) }) ?? indent_width)
-    let line_length_cfg = config.for_cop_owned("Layout/LineLength")
-    let max_line_length = if config.cop_enabled_in_config("Layout/LineLength") {
-        match line_length_cfg.get("Max") {
-            .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Option.Some(120i64)
-            .Some(rn.config.value.Value.Int(i)) => Option.Some(i)
-            .Some(v) => return .Err("unsupported Max ${v.inspect()}")
-        }
-    } else { Option<i64>.None }
-    let parens_cfg = config.for_cop_owned("Layout/SpaceInsideParens")
-    let space_inside_parens = config.cop_enabled_in_config("Layout/SpaceInsideParens") && (match parens_cfg.get("EnforcedStyle") { .Some(x3_) => x3_.as_str(), .None => Option<view str>.None }) != Option.Some("no_space")
-    .Ok(rn.cops.ConfiguredCop.StyleEndlessMethodCfg(Box.new(Cfg { style, indent_width, max_line_length, tab_width, space_inside_parens, target_ruby: config.target_ruby_version() })))
-}
-
-pub fn EndlessMethod.native_autocorrect(self_: EndlessMethod) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let comments: Vec<(u64, u64)> = ({
-        let o5_: Vec<(u64, u64)> = []
-        for c in file.parse.comments() {
-            let x4_ = ({
-                let l = c.location()
-                (l.start(), l.end())
-            })
-            o5_.push(x4_)
-        }
-        o5_
-    })
-    let (w, w_cx) = (Walker { comments, stack: [], offenses: [] }, WalkerCx { cfg: self_, src: file.source })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.style == .AllowAlways { return [] }
     let nodes = file.nodes()
-    for id in nodes.ids_of(prism.Kind.DefNode) {
-        // The old walk's stack: every node ruby-prism's visitor entered,
-        // plus the statements, arguments, `else`, `ensure`, `rescue` and
-        // `def` nodes it reaches through typed fields (unless the top is
-        // the same node), outermost first, with the def last.
-        let chain: Vec<u32> = ({
-            let o7_: Vec<u32> = []
-            for x6_ in nodes.ancestors(id) { o7_.push(x6_) }
-            o7_
-        })
-        chain.reverse()
-        chain.push(id)
-        w.stack.clear()
-        for a in chain {
-            let node = nodes.node(a)
-            if nodes.entered(a) { w.stack.push(node) } else if match (nodes.kind(a)) {
-                prism.Kind.StatementsNode | prism.Kind.ArgumentsNode | prism.Kind.ElseNode | prism.Kind.EnsureNode | prism.Kind.RescueNode | prism.Kind.DefNode => true
-                _ => false
-            } && !(match rs.seq.last(w.stack) { .Some(t) => same(t, node), .None => false }) { w.stack.push(node) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if cop.check(def, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_def`.
+priv fn Configured.check(cop: Configured, def: prism.DefNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let source = file.source
+    if is_endless(def) {
+        let is_multiline = is_multiline(source, def)
+        let message = match cop.style {
+            .Disallow => "Avoid endless method definitions."
+            .AllowSingleLine | .RequireSingleLine if is_multiline => "Avoid endless method definitions with multiple lines."
+            _ => return .None
         }
-        w.on_def(w_cx, rs.opt.unwrap(nodes.node(id).as_def_node()))
+        if is_exempt(def) { return .None }
+        let offense = offense(def, message)
+        return .Some(if cop.is_nested_in_correction(def, file) { move offense } else { (move offense).corrected_by([cop.multiline_edit(source, def)]) })
     }
-    w.offenses
+
+    if cop.style != .RequireSingleLine && cop.style != .RequireAlways { return .None }
+    let body = rn.cops.style_endless_method.body.only_statement(def)?
+    if has_discarded_comment(file.parse, def, body) || is_exempt(def) { return .None }
+    let place = rn.cops.style_endless_method.body.Place.of(file.nodes(), def)
+    if place.is_ambiguous || !rn.cops.style_endless_method.body.is_allowed(body, place, cop.ruby) { return .None }
+    let replacement = cop.endless_replacement(source, def, body)
+    if cop.is_too_long(source, def, replacement) { return .None }
+    if cop.style == .RequireAlways { return .Some(offense(def, "Use endless method definitions.").corrected_by(endless_edits(def, body))) }
+    if std.bytes.find_byte_opt(replacement, '\n').is_some() { return .None }
+    let offense = offense(def, "Use endless method definitions for single line methods.")
+    .Some(if cop.is_nested_in_correction(def, file) { move offense } else { (move offense).corrected_by(endless_edits(def, body)) })
 }
 
-/// What upstream reads of a def's Parser parent.
-@derive(Copy, Default)
-pub struct ParentCtx {
-    /// `command_position?`.
-    command_position: bool
-    /// `argument_receiving_call`: (`parenthesized?`, `arguments.one?`).
-    arg_call: Option<(bool, bool)>
-    /// `ambiguous_when_made_endless?`.
-    ambiguous: bool
+priv fn offense(def: prism.DefNode, message: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, message.clone(), def.location().start(), def.location().end())
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    src: view rn.source.SourceFile
+priv fn is_endless(def: prism.DefNode) -> bool { def.end_keyword_loc().is_none() }
+
+priv fn is_multiline(source: rn.source.SourceFile, def: prism.DefNode) -> bool {
+    rn.cops.util.line0(source, def.location().start()) != rn.cops.util.line0(source, def.location().end())
 }
 
-pub struct Walker {
-    comments: Vec<(u64, u64)>
-    /// Prism ancestors, the current node last.
-    stack: Vec<prism.Node>
-    offenses: Vec<rn.offense.Offense>
+/// A setter, or a method with a heredoc in it.
+priv fn is_exempt(def: prism.DefNode) -> bool {
+    rn.cops.util.assignment.is_setter(def.name().as_slice()) || rn.cops.style_endless_method.body.uses_heredoc(def)
 }
 
-pub fn same(a: prism.Node, b: prism.Node) -> bool {
-    let (la, lb) = (a.location(), b.location())
-    la.start().to_u32() == lb.start().to_u32() && la.end().to_u32() == lb.end().to_u32() && a.kind() == b.kind()
-}
-
-/// `ambiguous_operation(node) && ambiguous_enclosing_operation?(operation)`,
-/// given the def's Parser parent. The pattern only asks that the parent
-/// holds a def as its `if`/`unless` branch, its `and`/`or` left side or its
-/// `while`/`until` body: the def being checked may be any child, so a def in
-/// a modifier's condition or on the right of `and`/`or` counts too.
-/// `modifier_form?` is an `if`/`unless` keyword (not `elsif` or a ternary)
-/// or a `while`/`until` (not `while_post`) without `end`; `operator_keyword?`
-/// is any `and`/`or`.
-pub fn ambiguous_operation(p: prism.Node) -> bool {
-    if p.as_if_node() is .Some(i) {
-        // A modifier `if` has no `else` branch.
-        return (match i.if_keyword_loc() { .Some(k) => k.as_slice() == b"if", .None => false }) && i.end_keyword_loc().is_none() && def_body_ambiguous_operation(i.statements())
+/// `nested_in_multiline_correction?`: whether an enclosing endless method is
+/// rewritten too.
+priv fn Configured.is_nested_in_correction(cop: Configured, def: prism.DefNode, file: rn.cops.FileContext) -> bool {
+    let nodes = file.nodes()
+    let node = def.as_node()
+    while nodes.parent_node(node.index()) is .Some(parent) {
+        if parent.as_def_node() is .Some(outer) && is_endless(outer) {
+            let is_corrected = cop.style == .Disallow || (cop.style != .RequireAlways && is_multiline(file.source, outer))
+            if is_corrected && !rn.cops.style_endless_method.body.uses_heredoc(outer) { return true }
+        }
+        node = parent
     }
-    if p.as_unless_node() is .Some(u) {
-        return u.end_keyword_loc().is_none() && def_body_ambiguous_operation(u.statements())
-    }
-    if p.as_while_node() is .Some(w) {
-        return !w.is_begin_modifier() && w.end_keyword_loc().is_none() && def_body_ambiguous_operation(w.statements())
-    }
-    if p.as_until_node() is .Some(w) {
-        return !w.is_begin_modifier() && w.end_keyword_loc().is_none() && def_body_ambiguous_operation(w.statements())
-    }
-    if p.as_and_node() is .Some(a) { return a.left().as_def_node().is_some() }
-    if p.as_or_node() is .Some(o) { return o.left().as_def_node().is_some() }
     false
 }
 
-pub fn range(n: prism.Node) -> (u64, u64) {
-    let l = n.location()
-    (l.start(), l.end())
-}
-
-pub fn loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-/// Ruby's `String#lstrip` set: whitespace and NUL.
-pub fn strip_byte(b: u8) -> bool { b == 0 || rn.cops.util.is_space(b) }
-
-pub fn Walker.bytes(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new()
-    self__cx.src.buffer_bytes(begin, end, mut out)
-    out
-}
-
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.src.line_index().line_of(byte) }
-
-pub fn Walker.multiline(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> bool {
-    let (b, e) = range(d.as_node())
-    self_.line(self__cx, b) != self_.line(self__cx, e)
-}
-
-/// The Parser parent context of the def on top of the stack.
-pub fn Walker.parent_ctx(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> ParentCtx {
-    let me = d.as_node()
-    let n = self_.stack.len()
-    // The def is the top of the stack; its Prism parent is below it.
-    let base = if (match rs.seq.last(self_.stack) { .Some(t) => same(t, me), .None => false }) { n - 1 } else { n }
-    let ctx = ParentCtx.default()
-    let .Some(p1) = parent_ctx_at(base, self__cx, self_, 1) else {
-        ctx.command_position = true
-        return ctx
-    }
-    if p1.as_statements_node() is .Some(s) {
-        if s.body().len() > 1 {
-            ctx.command_position = true
-            return ctx
-        }
-        let .Some(p2) = parent_ctx_at(base, self__cx, self_, 2) else {
-            ctx.command_position = true
-            return ctx
-        }
-        ctx.command_position = match p2 {
-            k18_ if (k18_.kind() == prism.Kind.ProgramNode || k18_.kind() == prism.Kind.ParenthesesNode || k18_.kind() == prism.Kind.EmbeddedStatementsNode || k18_.kind() == prism.Kind.BeginNode || k18_.kind() == prism.Kind.RescueNode || k18_.kind() == prism.Kind.EnsureNode || k18_.kind() == prism.Kind.UnlessNode || k18_.kind() == prism.Kind.WhenNode || k18_.kind() == prism.Kind.InNode || k18_.kind() == prism.Kind.WhileNode || k18_.kind() == prism.Kind.UntilNode || k18_.kind() == prism.Kind.ForNode || k18_.kind() == prism.Kind.ClassNode || k18_.kind() == prism.Kind.ModuleNode || k18_.kind() == prism.Kind.SingletonClassNode || k18_.kind() == prism.Kind.BlockNode || k18_.kind() == prism.Kind.LambdaNode) => true
-            k19_ if k19_.kind() == prism.Kind.IfNode => (match p2.as_if_node() { .Some(i) => i.if_keyword_loc().is_some(), .None => false })
-            k20_ if k20_.kind() == prism.Kind.ElseNode => match parent_ctx_at(base, self__cx, self_, 3) {
-                .Some(p3) => match p3.as_if_node() {
-                    .Some(i) => i.if_keyword_loc().is_some()
-                    .None => true
-                }
-                .None => false
-            }
-            _ => false
-        }
-        ctx.ambiguous = ambiguous_operation(p2)
-        return ctx
-    }
-    if p1.as_arguments_node() is .Some(a) {
-        if (match parent_ctx_at(base, self__cx, self_, 2) { .Some(p) => p.as_call_node(), .None => Option<prism.CallNode>.None }) is .Some(c) {
-            // A setter is `assignment?`, so `command_position?` holds
-            // before its `setter_call?` line is reached; it is still the
-            // `argument_receiving_call`.
-            ctx.command_position = c.equal_loc().is_some()
-            let block_pass = (match c.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
-            let count = a.arguments().len() + (if block_pass { 1u64 } else { 0u64 })
-            let parenthesized = (match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false })
-            ctx.arg_call = Option.Some((parenthesized, count == 1))
-        }
-        return ctx
-    }
-    match p1 {
-        k21_ if (k21_.kind() == prism.Kind.ParenthesesNode || k21_.kind() == prism.Kind.RescueModifierNode || k21_.kind() == prism.Kind.BeginNode || k21_.kind() == prism.Kind.EnsureNode || k21_.kind() == prism.Kind.RescueNode) => { ctx.command_position = true }
-        k22_ if k22_.kind() == prism.Kind.MultiWriteNode => {}
-        _ => { ctx.command_position = rn.cops.style_endless_method.endless_method_body.is_assignment(p1) }
-    }
-    // The def is a modifier's condition or either side of `and`/`or`.
-    ctx.ambiguous = ambiguous_operation(p1)
-    ctx
-}
-
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, d: prism.DefNode) {
-    let name = d.name()
-    let name = name.as_slice()
-    let comparison = match name {
-        k23_ if (k23_ == b"==" || k23_ == b"===" || k23_ == b"!=" || k23_ == b"<=" || k23_ == b">=" || k23_ == b">" || k23_ == b"<") => true
-        _ => false
-    }
-    if (!comparison && name.ends_with(b"=")) || rn.cops.style_endless_method.endless_method_body.use_heredoc(d) { return }
-    let endless = d.end_keyword_loc().is_none()
-    match self__cx.cfg.style {
-        Style.AllowSingleLine | Style.AllowAlways => {
-            if !endless || !self_.multiline(self__cx, d) || self__cx.cfg.style == Style.AllowAlways { return }
-            let edits = self_.multiline_edits(self__cx, d)
-            self_.add(self__cx, d, MSG_MULTI_LINE, move edits)
-        }
-        Style.Disallow => {
-            if !endless { return }
-            let edits = self_.multiline_edits(self__cx, d)
-            self_.add(self__cx, d, MSG, move edits)
-        }
-        Style.RequireSingleLine => {
-            if endless && self_.multiline(self__cx, d) {
-                let edits = self_.multiline_edits(self__cx, d)
-                self_.add(self__cx, d, MSG_MULTI_LINE, move edits)
-            } else if self_.convertible(self__cx, d) is .Some(body) && !self_.endless_replacement(self__cx, d, body).contains('\n') {
-                let edits = if self_.nested_in_multiline_correction(self__cx) { Option<Vec<rn.offense.Edit>>.None } else {
-                    Option<Vec<rn.offense.Edit>>.Some(self_.endless_edits(self__cx, d, body))
-                }
-                self_.add(self__cx, d, MSG_REQUIRE_SINGLE, move edits)
-            }
-        }
-        Style.RequireAlways => {
-            if self_.convertible(self__cx, d) is .Some(body) {
-                let edits = Option<Vec<rn.offense.Edit>>.Some(self_.endless_edits(self__cx, d, body))
-                self_.add(self__cx, d, MSG_REQUIRE_ALWAYS, move edits)
-            }
-        }
-    }
-}
-
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, d: prism.DefNode, msg: str, move edits: Option<Vec<rn.offense.Edit>>) {
-    let (b, e) = range(d.as_node())
-    if self_.offenses.any({ o => o.begin == b && o.end == e }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, msg.clone(), b, e, move edits))
-}
-
-/// `nested_in_multiline_correction?`.
-pub fn Walker.nested_in_multiline_correction(self_: Walker, self__cx: WalkerCx) -> bool {
-    let n = rs.num.saturating_sub(self_.stack.len(), 1)
-    ({
-        let o27_ = false
-        for x26_ in self_.stack[..n] {
-            let a = x26_
-            if (rs.run({ () -> bool =>
-                let .Some(d) = a.as_def_node() else { return false }
-                if d.end_keyword_loc().is_some() || rn.cops.style_endless_method.endless_method_body.use_heredoc(d) { return false }
-                match self__cx.cfg.style {
-                    Style.Disallow => true
-                    Style.AllowSingleLine | Style.RequireSingleLine => self_.multiline(self__cx, d)
-                    _ => false
-                }
-            })) {
-                o27_ = true
-                break
-            }
-        }
-        o27_
-    })
-}
-
-/// The corrector block of a `correct_to_multiline` offense: `None`
-/// (empty corrector) when nested in a multiline correction.
-pub fn Walker.multiline_edits(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> Option<Vec<rn.offense.Edit>> {
-    if self_.nested_in_multiline_correction(self__cx) { return .None }
-    .Some([(self_.correct_to_multiline(self__cx, d))])
-}
-
-/// `receiver(node)`.
-pub fn Walker.receiver(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> Vec<u8> {
-    if d.receiver().is_none() { return [] }
-    let r = self_.bytes(self__cx, d.def_keyword_loc().end(), d.name_loc().start())
-    let lead = ({
-        let o29_: u64 = 0
-        for q30_ in r {
-            let b = q30_
-            if !(strip_byte(b)) { break }
-            o29_ += 1
-        }
-        o29_
-    })
-    r[lead..].to_vec()
-}
-
-/// `EndlessMethod#arguments(node)`.
-pub fn Walker.arguments(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> Vec<u8> {
-    let .Some(p) = d.parameters() else { return [] }
-    match (d.lparen_loc(), d.rparen_loc()) {
-        (.Some(l), .Some(r)) => self_.bytes(self__cx, l.start(), r.end())
-        _ => {
-            let pad: [u8] = if self__cx.cfg.space_inside_parens { b" " } else { b"" }
-            let (b, e) = loc_range(p.location())
-            let out = b"(".to_vec()
-            rs.bytes.extend(mut out, pad)
-            rs.bytes.extend(mut out, self_.bytes(self__cx, b, e))
-            rs.bytes.extend(mut out, pad)
-            out.push(')')
-            out
-        }
-    }
-}
-
-pub fn Walker.def_head(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> Vec<u8> {
-    let r = b"def ".to_vec()
-    rs.bytes.extend(mut r, self_.receiver(self__cx, d))
-    let (nb, ne) = loc_range(d.name_loc())
-    rs.bytes.extend(mut r, self_.bytes(self__cx, nb, ne))
-    rs.bytes.extend(mut r, self_.arguments(self__cx, d))
-    r
-}
+// ---- to a method with an `end` ----
 
 /// `correct_to_multiline`.
-pub fn Walker.correct_to_multiline(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> rn.offense.Edit {
-    let (begin, end) = range(d.as_node())
-    let col = rn.cops.util.column(self__cx.src, begin)
-    let r = self_.def_head(self__cx, d)
-    r.push('\n')
-    rs.bytes.extend(mut r, Vec.filled(col + self__cx.cfg.indent_width.to_u64(), 32u8))
-    // An endless def's body is one statement: its `StatementsNode`
-    // spans exactly `node.body.source`.
-    if d.body() is .Some(body) {
-        let (bb, be) = range(body)
-        rs.bytes.extend(mut r, self_.bytes(self__cx, bb, be))
+priv fn Configured.multiline_edit(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode) -> rn.offense.Edit {
+    let range = def.location()
+    let column = rn.cops.util.column(source, range.start())
+    let text = cop.signature(source, def)
+    text.push('\n')
+    for _ in 0..column + cop.indentation_width { text.push(' ') }
+    if def.body() is .Some(body) { source.buffer_bytes(body.location().start(), body.location().end(), mut text) }
+    text.push('\n')
+    for _ in 0..column { text.push(' ') }
+    text.push_bytes(b"end")
+    rn.offense.Edit.replace(range.start(), range.end(), move text)
+}
+
+/// `def receiver.name(arguments)`
+priv fn Configured.signature(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode) -> Vec<u8> {
+    let text = b"def ".to_vec()
+    if def.receiver().is_some() {
+        let begin = def.def_keyword_loc().end()
+        while is_stripped(source.raw[begin]) { begin += 1 }
+        source.buffer_bytes(begin, def.name_loc().start(), mut text)
     }
-    r.push('\n')
-    rs.bytes.extend(mut r, Vec.filled(col, 32u8))
-    rs.bytes.extend(mut r, b"end")
-    rn.offense.Edit { begin, end, replacement: r, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    source.buffer_bytes(def.name_loc().start(), def.name_loc().end(), mut text)
+
+    let .Some(params) = def.parameters() else { return move text }
+    if def.lparen_loc() is .Some(opening) && def.rparen_loc() is .Some(closing) {
+        source.buffer_bytes(opening.start(), closing.end(), mut text)
+        return move text
+    }
+    let padding = if cop.pads_parens { " " } else { "" }
+    text.push('(')
+    text.push_str(padding)
+    source.buffer_bytes(params.location().start(), params.location().end(), mut text)
+    text.push_str(padding)
+    text.push(')')
+    move text
+}
+
+/// What Ruby's `String#strip` removes.
+priv fn is_stripped(byte: u8) -> bool { byte == 0 || rn.cops.util.is_space(byte) }
+
+// ---- to an endless method ----
+
+/// `comment_in_discarded_range?`: whether a comment lies between the signature
+/// and the body, or between the body and the end.
+priv fn has_discarded_comment(tree: prism.Tree, def: prism.DefNode, body: prism.Node) -> bool {
+    let (signature_end, end) = (signature_end(def), def.location().end())
+    let range = body.location()
+    tree.comment_list.any({ comment =>
+        let (from, to) = (comment.start.to_u64(), comment.start.to_u64() + comment.len.to_u64())
+        (from >= signature_end && to <= range.start()) || (from >= range.end() && to <= end)
+    })
+}
+
+priv fn signature_end(def: prism.DefNode) -> u64 {
+    if def.parameters() is .Some(params) {
+        return if def.rparen_loc() is .Some(closing) { closing.end() } else { params.location().end() }
+    }
+    def.name_loc().end()
 }
 
 /// `endless_replacement`.
-pub fn Walker.endless_replacement(self_: Walker, self__cx: WalkerCx, d: prism.DefNode, body: prism.Node) -> Vec<u8> {
-    let r = self_.def_head(self__cx, d)
-    rs.bytes.extend(mut r, b" = ")
-    let (bb, be) = range(body)
-    rs.bytes.extend(mut r, self_.bytes(self__cx, bb, be))
-    while (match rs.seq.last(r) { .Some(b) => strip_byte(b), .None => false }) { let _ = r.try_pop() }
-    r
+priv fn Configured.endless_replacement(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode, body: prism.Node) -> Vec<u8> {
+    let text = cop.signature(source, def)
+    text.push_bytes(b" = ")
+    source.buffer_bytes(body.location().start(), body.location().end(), mut text)
+    let length = text.len()
+    while length > 0 && is_stripped(text[length - 1]) { length -= 1 }
+    text.truncate(length)
+    move text
 }
 
-/// The end of the signature (`signature_to_body_range`'s start).
-pub fn Walker.signature_end(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> u64 {
-    match d.parameters() {
-        .Some(p) => match d.rparen_loc() {
-            .Some(r) if d.lparen_loc().is_some() => r.end()
-            _ => p.location().end()
-        }
-        .None => d.name_loc().end()
+/// `too_long_when_made_endless?`, with what else is on the first and last line.
+priv fn Configured.is_too_long(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode, replacement: [u8]) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let (begin, end) = (def.location().start(), def.location().end())
+    let line = "${source.text(rn.cops.util.line_start_of(source, begin), begin)}${std.text.from_utf8_lossy(replacement)}${source.text(end, rn.cops.util.line_end_of(source.raw, end))}"
+    line_length(line, cop.tab_width) > max
+}
+
+/// `LineLengthHelp#line_length`.
+priv fn line_length(line: str, tab_width: i64) -> i64 {
+    // `indentation_difference`: none unless every line starts with a tab.
+    let tabs: u64 = 0
+    while tabs < line.len() && line.byte(tabs) == '\t' { tabs += 1 }
+    if tabs == line.len() { tabs = 0 }
+    for i in 1..line.len() {
+        if line.byte(i - 1) == '\n' && line.byte(i) != '\t' { tabs = 0 }
     }
-}
-
-/// `convertible_to_endless?`: the Parser body when it holds.
-pub fn Walker.convertible(self_: Walker, self__cx: WalkerCx, d: prism.DefNode) -> Option<prism.Node> {
-    let end_kw = (match d.end_keyword_loc() { .Some(t31_) => t31_, .None => return .None })
-    (match d.body() { .Some(t32_) => t32_, .None => return .None })
-    let body = (match rn.cops.style_endless_method.endless_method_body.single_body(d) { .Some(t33_) => t33_, .None => return .None })
-    // comment_in_discarded_range?
-    let (bb, be) = range(body)
-    let discarded = [(self_.signature_end(self__cx, d), bb), (be, end_kw.end())]
-    if self_.comments.any({ p38_ =>
-        let (cb, ce) = p38_
-        ({
-            let o37_ = false
-            for x36_ in discarded {
-                let (rb, re) = x36_
-                if (cb >= rb && ce <= re) {
-                    o37_ = true
-                    break
-                }
-            }
-            o37_
-        })
-    }) { return .None }
-    let ctx = self_.parent_ctx(self__cx, d)
-    if !self_.endless_method_body(self__cx, body, ctx) { return .None }
-    if self_.too_long(self__cx, d, body) || ctx.ambiguous { return .None }
-    .Some(body)
-}
-
-/// `endless_method_body?`.
-pub fn Walker.endless_method_body(self_: Walker, self__cx: WalkerCx, body: prism.Node, ctx: ParentCtx) -> bool {
-    if match body {
-        k39_ if (k39_.kind() == prism.Kind.ParenthesesNode || k39_.kind() == prism.Kind.BeginNode || k39_.kind() == prism.Kind.RescueModifierNode || k39_.kind() == prism.Kind.MultiWriteNode) => true
-        _ => false
-    } { return false }
-    if rn.cops.style_endless_method.endless_method_body.low_precedence_body(body) || rn.cops.style_endless_method.endless_method_body.ends_with_omission(body) { return false }
-    let assignment = rn.cops.style_endless_method.endless_method_body.is_assignment(body)
-    if assignment {
-        let v = rn.cops.style_endless_method.endless_method_body.assigned_value(body)
-        if (match (v ?? body).as_array_node() { .Some(a) => a.opening_loc().is_none(), .None => false }) { return false }
-    }
-    !self_.command_disallowed(self__cx, body, ctx, assignment)
-}
-
-/// `command_disallowed_in_endless_body?`.
-pub fn Walker.command_disallowed(self_: Walker, self__cx: WalkerCx, body: prism.Node, ctx: ParentCtx, assignment: bool) -> bool {
-    if assignment && rn.cops.style_endless_method.endless_method_body.command_call((rn.cops.style_endless_method.endless_method_body.assigned_value(body) ?? body)) { return true }
-    // body_disallowed_outside_statement?
-    if body.as_def_node() is .Some(inner) && inner.end_keyword_loc().is_none() && (match rn.cops.style_endless_method.endless_method_body.single_body(inner) { .Some(b) => rn.cops.style_endless_method.endless_method_body.command_call(b), .None => false }) { return true }
-    let blocks = rn.cops.style_endless_method.endless_method_body.do_end_blocks(body)
-    if rn.cops.style_endless_method.endless_method_body.command_call(body) && !ctx.command_position {
-        match ctx.arg_call {
-            .None => return true
-            .Some((_, one)) => { if self__cx.cfg.target_ruby < 4.0 || !one { return true } }
-        }
-    }
-    if ctx.arg_call is .Some((parenthesized, _)) && !parenthesized && blocks.any({ x42_ => x42_.is_some() }) { return true }
-    if rn.cops.style_endless_method.endless_method_body.negated_command_call(body) { return true }
-    blocks.any({ s => (match s { .Some(x45_) => rn.cops.style_endless_method.endless_method_body.command_call(x45_), .None => false }) })
-}
-
-/// `too_long_when_made_endless?`.
-pub fn Walker.too_long(self_: Walker, self__cx: WalkerCx, d: prism.DefNode, body: prism.Node) -> bool {
-    let .Some(max) = self__cx.cfg.max_line_length else { return false }
-    let (.Some(end_kw), kw) = (d.end_keyword_loc(), d.def_keyword_loc()) else { return false }
-    let src = self__cx.src
-    let kw_line = self_.line(self__cx, kw.start())
-    let kw_col = rn.cops.util.column(src, kw.start())
-    let end_line = self_.line(self__cx, end_kw.end())
-    let end_col = rn.cops.util.column(src, end_kw.end())
-    let line: str = ({
-        let o47_ = ""
-        let n48_: u64 = 0
-        for x46_ in rs.text.chars(src.line_text(kw_line)) {
-            if n48_ >= kw_col { break }
-            n48_ += 1
-            o47_.push_scalar(x46_)
-        }
-        o47_
-    })
-    line.push(std.text.from_utf8_lossy(self_.endless_replacement(self__cx, d, body)))
-    rs.text.extend(mut line, ({
-        let o49_: Vec<u32> = []
-        let n51_: u64 = 0
-        for x50_ in rs.text.chars(src.line_text(end_line)) {
-            n51_ += 1
-            if n51_ <= end_col { continue }
-            o49_.push(x50_)
-        }
-        o49_
-    }))
-    line_length(line, self__cx.cfg.tab_width) > max
-}
-
-/// `LineLengthHelp#line_length`: characters plus `indentation_difference`.
-pub fn line_length(line: str, tab_width: i64) -> i64 {
-    let chars: Vec<u32> = ({
-        let o53_: Vec<u32> = []
-        for x52_ in rs.text.chars(line) { o53_.push(x52_) }
-        o53_
-    })
-    // `line.match?(/^[^\t]/)`: some line start is followed by a non-tab.
-    let any_untabbed = ({
-        let o55_ = false
-        let i56_: u64 = 0
-        for x57_ in chars {
-            let x54_ = (i56_, x57_)
-            i56_ += 1
-            let (i, c) = x54_
-            if ((i == 0 || chars[i - 1] == '\n') && c != '\t') {
-                o55_ = true
-                break
-            }
-        }
-        o55_
-    })
-    let index = if any_untabbed { 0 } else {
-        (({
-            let o59_: Option<u64> = .None
-            let i60_: u64 = 0
-            for x58_ in chars {
-                let c = x58_
-                if (c != '\t') {
-                    o59_ = .Some(i60_)
-                    break
-                }
-                i60_ += 1
-            }
-            o59_
-        }) ?? 0)
-    }
-    chars.len().to_i64() + index.to_i64() * (tab_width - 1)
+    line.char_count().to_i64() + tabs.to_i64() * (tab_width - 1)
 }
 
 /// `correct_to_endless`.
-pub fn Walker.endless_edits(self_: Walker, self__cx: WalkerCx, d: prism.DefNode, body: prism.Node) -> Vec<rn.offense.Edit> {
-    let (bb, be) = range(body)
-    let end_kw = (match d.end_keyword_loc() { .Some(l) => l.end(), .None => be })
+priv fn endless_edits(def: prism.DefNode, body: prism.Node) -> Vec<rn.offense.Edit> {
     let edits: Vec<rn.offense.Edit> = []
-    match d.parameters() {
-        .Some(p) if d.lparen_loc().is_none() => {
-            edits.push(endless_edits_edit(d.name_loc().end(), p.location().start(), b"("))
-            edits.push(endless_edits_edit(self_.signature_end(self__cx, d), bb, b") = "))
-        }
-        _ => edits.push(endless_edits_edit(self_.signature_end(self__cx, d), bb, b" = "))
+    let is_bare = def.lparen_loc().is_none()
+    if is_bare && def.parameters() is .Some(params) {
+        edits.push(rn.offense.Edit.replace(def.name_loc().end(), params.location().start(), b"(".to_vec()))
+        edits.push(rn.offense.Edit.replace(signature_end(def), body.location().start(), b") = ".to_vec()))
+    } else {
+        edits.push(rn.offense.Edit.replace(signature_end(def), body.location().start(), b" = ".to_vec()))
     }
-    edits.push(endless_edits_edit(be, end_kw, b""))
-    edits
+    edits.push(rn.offense.Edit.remove(body.location().end(), def.location().end()))
+    move edits
 }
-
-/// An optional integer setting of another cop.
-pub fn other_int(config: rn.config.config.Config, cop: str, key: str, name: str) -> Result<Option<i64>, str> {
-    let other = config.for_cop_owned(cop)
-    opt_int(other.get(key), name)
-}
-
-pub fn def_body_ambiguous_operation(s: Option<prism.StatementsNode>) -> bool {
-    (match s { .Some(s) => ({
-        let body = s.body()
-        body.len() == 1 && ({
-            let o17_ = true
-            for x16_ in body.iter() {
-                let n = x16_
-                if !(n.as_def_node().is_some()) {
-                    o17_ = false
-                    break
-                }
-            }
-            o17_
-        })
-    }), .None => false })
-}
-
-pub fn parent_ctx_at(base: u64, self__cx: WalkerCx, self_: Walker, i: u64) -> Option<prism.Node> {
-    if i <= base { rs.seq.get(self_.stack, base - i) } else { Option<prism.Node>.None }
-}
-
-pub fn endless_edits_edit(begin: u64, end: u64, r: [u8]) -> rn.offense.Edit { rn.offense.Edit { begin, end, replacement: r.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None } }

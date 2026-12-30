@@ -2,301 +2,131 @@ namespace rn.cops.style_frozen_string_literal_comment
 
 pub const COP_NAME: str = "Style/FrozenStringLiteralComment"
 
-pub const MSG_MISSING_TRUE: str = "Missing magic comment `# frozen_string_literal: true`."
-
-pub const MSG_MISSING: str = "Missing frozen string literal comment."
-
-pub const MSG_UNNECESSARY: str = "Unnecessary frozen string literal comment."
-
-pub const MSG_DISABLED: str = "Frozen string literal comment must be set to `true`."
-
-pub const FROZEN_STRING_LITERAL_ENABLED: str = "# frozen_string_literal: true"
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFrozenStringLiteralComment), notes: "Verified 0 diffs: spec corpus (65), 5 src + 5 default repos with own config (484), EnforcedStyle always/always_true/never x target Ruby 2.7 and 3.4 (Prism) on 5 src repos, 69 adversarial files at 2.7/3.2/3.3/3.4 (CRLF, `\\r\\r\\n`, BOM, =begin at EOF, emacs/vim, shebang, __END__, `# encoding: binary` with non-UTF-8 bytes), cop errors included. -a/-A identical on spec corpus, adversarial files, sinatra and rubocop-rspec under every style. Only an unknown EnforcedStyle goes to the bridge. Reproduces upstream's NoMethodError/ArgumentError when the comment is only inside =begin/=end" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct FrozenStringLiteralComment {
+pub const AUTOCORRECTS: bool = true
 
+const COMMENT: str = "# frozen_string_literal: true"
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("always") => .Always
+        .Some("always_true") => .AlwaysTrue
+        .Some("never") => .Never
+        _ => if options.get("EnforcedStyle") is .Some(value) { return .Err("unsupported EnforcedStyle ${value.to_s()}") } else { .Always }
+    }
+    .Ok(.StyleFrozenStringLiteralComment(Box.new(Configured { style })))
 }
 
 @derive(Copy, Eq)
-pub enum Style {
-    Always
-    AlwaysTrue
-    Never
-}
+enum Style { Always, AlwaysTrue, Never }
 
 @derive(Copy)
-pub struct Settings {
-    style: Style
-}
+pub struct Configured { style: Style }
 
-pub fn FrozenStringLiteralComment.name(self_: FrozenStringLiteralComment) -> str from {} { COP_NAME }
-
-pub fn FrozenStringLiteralComment.configure(self_: FrozenStringLiteralComment, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match cop_config.get("EnforcedStyle") {
-        .None => Style.Always
-        .Some(v) => match v.as_str() {
-            .Some("always") => Style.Always
-            .Some("always_true") => Style.AlwaysTrue
-            .Some("never") => Style.Never
-            _ => return .Err("unsupported EnforcedStyle ${v.to_s()}")
-        }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache } {
+    if file.tokens().is_empty() { return [] }
+    let (class, message) = match cop.check(file) {
+        .Ok(.None) => return []
+        .Ok(.Some(offense)) => return [offense.clone()]
+        .Err(.NoComment) => ("NoMethodError", "undefined method `pos' for nil")
+        .Err(.InvalidByteSequence) => ("ArgumentError", "invalid byte sequence in UTF-8")
     }
-    .Ok(rn.cops.ConfiguredCop.StyleFrozenStringLiteralCommentSettings(Box.new(Settings { style })))
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class, message })
+    []
 }
-
-pub fn FrozenStringLiteralComment.native_autocorrect(self_: FrozenStringLiteralComment) -> bool { true }
 
 /// An exception upstream raises in `on_new_investigation`.
-pub enum Raise {
+enum Raise {
     /// `nil.pos`: no token is a frozen string literal comment.
     NoComment
-    /// A regexp matched against a token text with invalid UTF-8.
+    /// A regexp matched against the text of a token that is not valid UTF-8.
     InvalidByteSequence
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache } {
-    let cx = Cx.new(file)
-    if cx.tokens.is_empty() { return Vec.new() }
-    let result = match self_.style {
-        Style.Never => cx.ensure_no_comment()
-        Style.AlwaysTrue => cx.ensure_enabled_comment()
-        Style.Always => Result<Option<rn.offense.Offense>, Raise>.Ok(cx.ensure_comment())
-    }
-    match move result {
-        .Ok(offense) => {
-            let found: Vec<rn.offense.Offense> = []
-            rs.seq.extend_opt(mut found, move offense)
-            found
-        }
-        .Err(raise) => {
-            let (class, message) = match raise {
-                Raise.NoComment => ("NoMethodError", "undefined method `pos' for nil")
-                Raise.InvalidByteSequence => { ("ArgumentError", "invalid byte sequence in UTF-8") }
-            }
-            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class, message })
-            Vec.new()
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext) -> Result<Option<rn.offense.Offense>, Raise> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    match cop.style {
+        .Always => .Ok(if has_comment(file) { .None } else { .Some(missing(file, "Missing frozen string literal comment.")) })
+        .Never => if has_comment(file) { .Ok(.Some(unnecessary(file)?)) } else { .Ok(.None) }
+        .AlwaysTrue => match rn.cops.mixins.frozen_string_literal.first_setting(file) {
+            .None => .Ok(.Some(missing(file, "Missing magic comment `${COMMENT}`.")))
+            .Some(.Bool(true)) => .Ok(.None)
+            .Some(_) => .Ok(.Some(disabled(file)?))
         }
     }
 }
 
-@derive(Copy)
-pub struct Cx {
-    file: view rn.cops.FileContext
-    tokens: view rn.tokens.Tokens
-    raw: [u8]
-    binary: bool
+/// `frozen_string_literal_comment_exists?`: whether a leading comment sets it to
+/// `true` or `false`.
+priv fn has_comment(file: rn.cops.FileContext) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
+    for line0 in 0..rn.cops.mixins.frozen_string_literal.leading_comment_lines(file) {
+        if rn.cops.mixins.frozen_string_literal.comment_at(file, line0).frozen_string_literal() is .Some(setting) && setting is .Bool(_) { return true }
+    }
+    false
 }
 
-pub fn Cx.new(file: rn.cops.FileContext) -> Cx needs { rn.tokens.lex.Lexer } {
-    Cx { file, tokens: file.tokens(), raw: file.source.raw, binary: file.source.encoding().is_binary() }
-}
-
-pub fn Cx.ensure_no_comment(self_: Cx) -> Result<Option<rn.offense.Offense>, Raise> needs { rx.Cache } {
-    if !self_.frozen_string_literal_comment_exists() { return .Ok(Option<rn.offense.Offense>.None) }
-    (match self_.unnecessary_comment_offense() { .Ok(x2_) => Result<Option<rn.offense.Offense>, Raise>.Ok(Option.Some(x2_)), .Err(v3_) => Result<Option<rn.offense.Offense>, Raise>.Err(v3_) })
-}
-
-pub fn Cx.ensure_comment(self_: Cx) -> Option<rn.offense.Offense> needs { rx.Cache } {
-    if self_.frozen_string_literal_comment_exists() { return .None }
-    .Some(self_.missing_offense(MSG_MISSING))
-}
-
-pub fn Cx.ensure_enabled_comment(self_: Cx) -> Result<Option<rn.offense.Offense>, Raise> needs { rx.Cache } {
-    let lines = self_.leading_comment_lines()
-    // `frozen_string_literal_specified?`, then
-    // `frozen_string_literals_enabled?` (the target Ruby version is
-    // always known, and the first specifying comment decides).
-    for l in lines {
-        let c = rn.cops.style_frozen_string_literal_comment.magic_comment.parse(l)
-        if !c.frozen_string_literal_specified() { continue }
-        if c.frozen_string_literal_true() { return .Ok(Option<rn.offense.Offense>.None) }
-        return match self_.disabled_offense() {
-            .Ok(x6_) => Result<Option<rn.offense.Offense>, Raise>.Ok(Option.Some(x6_))
-            .Err(v7_) => Result<Option<rn.offense.Offense>, Raise>.Err(v7_)
+/// `missing_offense` and `missing_true_offense`, corrected by `insert_comment`.
+priv fn missing(file: rn.cops.FileContext, message: str) -> rn.offense.Offense needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let length = file.source.raw.len()
+    let corrector = rn.corrector.Corrector.new(length)
+    // Alone in the corrector, neither can clobber.
+    let _ = match last_special_comment(file) {
+        .Some(comment) => {
+            let (begin, end) = line_range(file, comment)
+            corrector.insert_after(begin, end, "\n${COMMENT}")
         }
+        .None => corrector.insert_before(0, length, "${COMMENT}\n")
     }
-    .Ok(Option.Some(self_.missing_offense(MSG_MISSING_TRUE)))
+    // `source_range(buffer, 0, 0)` is the first character.
+    rn.offense.Offense.new(COP_NAME, message.clone(), 0, rn.cops.util.byte_at_char(file.source, 1)).corrected_with(move corrector)
 }
 
-/// `FrozenStringLiteral#frozen_string_literal_comment_exists?`.
-pub fn Cx.frozen_string_literal_comment_exists(self_: Cx) -> bool needs { rx.Cache } {
-    self_.leading_comment_lines().any({ l => rn.cops.style_frozen_string_literal_comment.magic_comment.parse(l).valid_literal_value() })
-}
-
-/// `FrozenStringLiteral#leading_comment_lines`.
-pub fn Cx.leading_comment_lines(self_: Cx) -> Vec<str> {
-    let toks = self_.tokens.as_slice()
-    let count = match ({
-        let o13_: Option<view rn.tokens.Token> = .None
-        for x12_ in toks {
-            let t = x12_
-            if (!t.comment()) {
-                o13_ = .Some(x12_)
-                break
-            }
-        }
-        o13_
-    }) {
-        .Some(t) => self_.tokens.line(t) - 1
-        .None => self_.processed_line_count()
-    }
-    ({
-        let o15_: Vec<str> = []
-        for i in 0..count {
-            let x14_ = self_.line(i)
-            o15_.push(x14_)
-        }
-        o15_
-    })
-}
-
-/// `processed_source.lines.size`: `Buffer#source_lines`, cut at an
-/// `__END__` line after the last token's line.
-pub fn Cx.processed_line_count(self_: Cx) -> u64 {
-    let all_ = self_.file.source.line_count()
-    let last_token_line = (match rs.seq.last_view(self_.tokens.as_slice()) { .Some(t) => self_.tokens.line(t), .None => all_ })
-    (({
-        let o17_: Option<u64> = .None
-        for x16_ in last_token_line..all_ {
-            let i = x16_
-            if (self_.file.source.line_bytes(i) == b"__END__") {
-                o17_ = .Some(x16_)
-                break
-            }
-        }
-        o17_
-    }) ?? all_)
-}
-
-/// Line `line0` of `processed_source.lines`, as text the regexps can
-/// read (see [`as_text`]).
-pub fn Cx.line(self_: Cx, line0: u64) -> str { self_.as_text(self_.file.source.line_bytes(line0)) ?? "" }
-
-/// Bytes of the buffer as UTF-8 text for upstream's regexps: in a
-/// binary (ASCII-8BIT) source a byte above 0x7F is neither alphanumeric
-/// nor a space, which `\x01` stands for. `None`: invalid UTF-8 (Ruby's
-/// `valid_encoding?` is false, and matching it raises).
-pub fn Cx.as_text(self_: Cx, bytes: [u8]) -> Option<str> {
-    if self_.binary && !rs.bytes.is_ascii(bytes) {
-        let mapped: str = ({
-            let o19_ = ""
-            for b in bytes {
-                let x18_ = if b < 0x80 { b.to_u32() } else { '\x01' }
-                o19_.push_scalar(x18_)
-            }
-            o19_
-        })
-        return .Some(mapped)
-    }
-    rs.bytes.utf8(bytes)
-}
-
-pub fn Cx.token_text(self_: Cx, t: rn.tokens.Token) -> Option<str> {
-    self_.as_text(self_.tokens.text(t))
-}
-
-/// `frozen_string_literal_comment`: the first token (of all of them)
-/// whose text specifies the frozen string literal.
-pub fn Cx.frozen_string_literal_comment(self_: Cx) -> Result<(view rn.tokens.Token, str), Raise> needs { rx.Cache } {
-    for t in self_.tokens.as_slice() {
-        let .Some(text) = self_.token_text(t) else { return .Err(Raise.InvalidByteSequence) }
-        if rn.cops.style_frozen_string_literal_comment.magic_comment.parse(text).frozen_string_literal_specified() { return .Ok((t, text)) }
-    }
-    .Err(Raise.NoComment)
-}
-
-/// `last_special_comment`: the shebang and/or encoding comment that the
-/// inserted comment goes after.
-pub fn Cx.last_special_comment(self_: Cx) -> Option<view rn.tokens.Token> needs { rx.Cache } {
-    let toks = self_.tokens.as_slice()
-    let token = Option<view rn.tokens.Token>.None
-    let i: u64 = 0
-    if self_.tokens.text(toks[0]).starts_with(b"#!") {
-        token = Option.Some(toks[0])
-        i = 1
-    }
-    if rs.seq.get_view(toks, i) is .Some(next) && self_.token_text(next) is .Some(text) && rn.cops.style_frozen_string_literal_comment.magic_comment.parse(text).encoding_specified() { token = Option.Some(next) }
-    token
-}
-
-pub fn Cx.offense(self_: Cx, begin: u64, end: u64, message: str, move corrector: rn.corrector.Corrector) -> rn.offense.Offense {
-    rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() }
-}
-
-/// `missing_offense` / `missing_true_offense`, corrected by
-/// `insert_comment`.
-pub fn Cx.missing_offense(self_: Cx, message: str) -> rn.offense.Offense needs { rx.Cache } {
-    let c = rn.corrector.Corrector.new(self_.raw.len())
-    let _ = match self_.last_special_comment() {
-        .Some(t) => {
-            let (b, e) = self_.line_range(self_.tokens.line(t) - 1)
-            c.insert_after(b, e, "\n${FROZEN_STRING_LITERAL_ENABLED}")
-        }
-        .None => c.insert_before(0, self_.raw.len(), "${FROZEN_STRING_LITERAL_ENABLED}\n")
-    }
-    // `source_range(buffer, 0, 0)`: the first character (length 1).
-    let end = rn.cops.util.byte_at_char(self_.file.source, 1)
-    self_.offense(0, end, message, move c)
+/// The shebang or the encoding comment after it, below which the comment goes.
+priv fn last_special_comment(file: rn.cops.FileContext) -> Option<rn.tokens.Token> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let tokens = file.tokens().as_slice()
+    let has_shebang = file.tokens().text(tokens[0]).starts_with(b"#!")
+    let next: u64 = if has_shebang { 1 } else { 0 }
+    if next < tokens.len() && magic_comment(file, tokens[next]) is .Some(comment) && comment.encoding_specified() { return .Some(tokens[next]) }
+    if has_shebang { .Some(tokens[0]) } else { .None }
 }
 
 /// `unnecessary_comment_offense`, corrected by `remove_comment`.
-pub fn Cx.unnecessary_comment_offense(self_: Cx) -> Result<rn.offense.Offense, Raise> needs { rx.Cache } {
-    let (t, _) = (match self_.frozen_string_literal_comment() { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })
-    let c = rn.corrector.Corrector.new(self_.raw.len())
-    let _ = c.remove(t.begin, self_.surrounding_space_right(t.end))
-    .Ok(self_.offense(t.begin, t.end, MSG_UNNECESSARY, move c))
+priv fn unnecessary(file: rn.cops.FileContext) -> Result<rn.offense.Offense, Raise> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let (token, _) = frozen_string_literal_comment(file)?
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.remove(token.begin, rn.cops.util.range_help.space_right(file.source.raw, token.end, true))
+    .Ok(rn.offense.Offense.new(COP_NAME, "Unnecessary frozen string literal comment.", token.begin, token.end).corrected_with(move corrector))
 }
 
 /// `disabled_offense`, corrected by `enable_comment`.
-pub fn Cx.disabled_offense(self_: Cx) -> Result<rn.offense.Offense, Raise> needs { rx.Cache } {
-    let (t, text) = (match self_.frozen_string_literal_comment() { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) })
-    let c = rn.corrector.Corrector.new(self_.raw.len())
-    let (b, e) = self_.line_range(self_.tokens.line(t) - 1)
-    let _ = c.replace(b, e, rn.cops.style_frozen_string_literal_comment.magic_comment.parse(text).new_frozen_string_literal_true())
-    .Ok(self_.offense(t.begin, t.end, MSG_DISABLED, move c))
+priv fn disabled(file: rn.cops.FileContext) -> Result<rn.offense.Offense, Raise> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let (token, format) = frozen_string_literal_comment(file)?
+    let (begin, end) = line_range(file, token)
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.replace(begin, end, if format == .Emacs { "# -*- frozen_string_literal: true -*-" } else { COMMENT })
+    .Ok(rn.offense.Offense.new(COP_NAME, "Frozen string literal comment must be set to `true`.", token.begin, token.end).corrected_with(move corrector))
 }
 
-/// `range_with_surrounding_space(range, side: :right)`'s end: spaces
-/// and tabs, then every newline (a CRLF is one newline in the buffer).
-pub fn Cx.surrounding_space_right(self_: Cx, pos: u64) -> u64 {
-    let pos = pos
-    let raw = self_.raw
-    while match (rs.seq.get(raw, pos)) {
-        .Some(' ' | '\t') => true
-        _ => false
-    } { pos += 1 }
-    loop {
-        if rs.seq.get(raw, pos) == Option.Some('\n') { pos += 1 } else if rs.seq.get(raw, pos) == Option.Some('\r') && rs.seq.get(raw, pos + 1) == Option.Some('\n') { pos += 2 } else { return pos }
+/// `frozen_string_literal_comment`: the first token, of any type, whose text
+/// reads as one.
+priv fn frozen_string_literal_comment(file: rn.cops.FileContext) -> Result<(rn.tokens.Token, rn.cops.util.magic_comment.Format), Raise> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    for token in file.tokens().as_slice() {
+        let .Some(comment) = magic_comment(file, token) else { return .Err(.InvalidByteSequence) }
+        if comment.frozen_string_literal_specified() { return .Ok((token, comment.format())) }
     }
+    .Err(.NoComment)
 }
 
-/// `buffer.line_range(line)` for the 0-based `line0`, in raw bytes: up
-/// to the line's LF (before the CR of a CRLF), or the end of the file.
-pub fn Cx.line_range(self_: Cx, line0: u64) -> (u64, u64) {
-    let index = self_.file.source.line_index()
-    let start = index.line_start(line0)
-    let end = match ({
-        let o24_: Option<u64> = .None
-        let i25_: u64 = 0
-        for x23_ in self_.raw[start..] {
-            let b = x23_
-            if (b == '\n') {
-                o24_ = .Some(i25_)
-                break
-            }
-            i25_ += 1
-        }
-        o24_
-    }) {
-        .Some(i) => {
-            let lf = start + i
-            if lf > start && self_.raw[lf - 1] == '\r' { lf - 1 } else { lf }
-        }
-        .None => self_.raw.len()
-    }
-    (start, end)
+/// A token's text as a magic comment; `None` when it is not valid UTF-8.
+priv fn magic_comment(file: rn.cops.FileContext, token: rn.tokens.Token) -> Option<rn.cops.util.magic_comment.MagicComment> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let bytes = file.tokens().text(token)
+    if file.source.encoding().is_binary() { return .Some(rn.cops.util.magic_comment.MagicComment.parse(rn.cops.util.magic_comment.binary_text(bytes))) }
+    if !std.bytes.is_valid_utf8(bytes) { return .None }
+    .Some(rn.cops.util.magic_comment.MagicComment.parse(std.text.from_utf8_lossy(bytes)))
+}
+
+/// `buffer.line_range` of the line that a token starts on.
+priv fn line_range(file: rn.cops.FileContext, token: rn.tokens.Token) -> (u64, u64) {
+    let begin = rn.cops.util.line_start_of(file.source, token.begin)
+    (begin, rn.cops.util.line_end_of(file.source.raw, begin))
 }
