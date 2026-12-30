@@ -1,86 +1,70 @@
 namespace rn.cops.style_hash_syntax
 
-priv fn run(src: str, cfg: Config) -> Vec<(u64, u64, str, Vec<(u64, u64, str)>)> needs { prism.C, std.sys.Env, rx.Cache } {
-    let result = prism.parse_latest(src)
-    assert (result.errors().len() == 0)
-    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
-    let root = result.node()
-    let nodes = rn.cops.nodes.NodeIndex.build(root)
-    let offs = check(file, nodes, cfg)
-    rn.offense.sort(mut offs)
-    ({
-        let o1_: Vec<(u64, u64, str, Vec<(u64, u64, str)>)> = []
-        for o in move offs {
-            let x0_ = ({
-                let edits = ({
-                    let o3_: Vec<(u64, u64, str)> = []
-                    for e in o.edits {
-                        let x2_ = (e.begin, e.end, e.replacement_str().clone())
-                        o3_.push(x2_)
-                    }
-                    o3_
-                })
-                (o.begin, o.end, o.message, edits)
-            })
-            o1_.push(x0_)
-        }
-        o1_
-    })
+struct Found {
+    message: str
+    edits: Vec<(u64, u64, str)>
 }
 
-priv fn cfg(style: Style, shorthand: Shorthand, target: f64) -> Config {
-    Config { style, shorthand, target_ruby_version: target, ..Config.default() }
+priv fn run(source: str, style: Style, shorthand: Shorthand, target_ruby_version: f64) -> Vec<Found> needs { prism.C, std.sys.Env, rx.Cache } {
+    let tree = prism.parse_latest(source)
+    assert tree.errors().is_empty()
+    let cop = Configured { style, shorthand, rockets_with_symbol_values: false, rockets_for_non_alnum_endings: false, target_ruby_version }
+    let offenses = check(cop, rn.cops.nodes.NodeIndex.build(tree.node()), rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(source)))
+    rn.offense.sort(mut offenses)
+    let found: Vec<Found> = []
+    for offense in offenses {
+        let edits: Vec<(u64, u64, str)> = []
+        for edit in offense.edits { edits.push((edit.begin, edit.end, edit.replacement_str())) }
+        found.push(Found { message: offense.message.clone(), edits: move edits })
+    }
+    move found
 }
 
 test "ruby19 rockets" {
     provide { prism.C, std.sys.Host, rx.Cache } {
-        let offs = run("x = { :a => 1, :b? => 2 }\n", cfg(Style.Ruby19, Shorthand.Either, 2.7))
-        assert (offs.len()) == 2
-        assert (offs[0].2) == MSG_19
-        assert (offs[0].3) == ([(6, 12, "a: ")])
+        let found = run("x = { :a => 1, :b? => 2 }\n", .Ruby19, .Either, 2.7)
+        assert found.len() == 2
+        assert found[0].message == MSG_19
+        assert found[0].edits == [(6, 12, "a: ")]
     }
 }
 
 test "ruby19 return wraps" {
     provide { prism.C, std.sys.Host, rx.Cache } {
-        let offs = run("return :a => 1\n", cfg(Style.Ruby19, Shorthand.Either, 2.7))
-        assert (offs[0].3) == ([(7, 7, "{"), (7, 13, "a: "), (14, 14, "}")])
+        assert run("return :a => 1\n", .Ruby19, .Either, 2.7)[0].edits == [(7, 7, "{"), (7, 13, "a: "), (14, 14, "}")]
     }
 }
 
 test "hash rockets style" {
     provide { prism.C, std.sys.Host, rx.Cache } {
-        let offs = run("f(a: 1, \"b\": 2)\n", cfg(Style.HashRockets, Shorthand.Either, 2.7))
-        assert (offs.len()) == 2
-        assert (offs[0].3) == ([(2, 3, ":a => "), (3, 5, "")])
-        assert (offs[1].3[0]) == (8, 11, ":\"b\" => ")
+        let found = run("f(a: 1, \"b\": 2)\n", .HashRockets, .Either, 2.7)
+        assert found.len() == 2
+        assert found[0].edits == [(2, 3, ":a => "), (3, 5, "")]
+        assert found[1].edits[0] == (8, 11, ":\"b\" => ")
     }
 }
 
 test "shorthand always adds parentheses" {
     provide { prism.C, std.sys.Host, rx.Cache } {
-        let offs = run("foo value: value\nbar\n", cfg(Style.Ruby19, Shorthand.Always, 3.1))
-        assert (offs.len()) == 1
-        assert (offs[0].2) == OMIT_HASH_VALUE_MSG
-        assert (offs[0].3) == ([(3, 4, "("), (4, 16, "value:"), (16, 16, ")")])
-        let offs = run("foo value: value\n", cfg(Style.Ruby19, Shorthand.Always, 3.1))
-        assert (offs[0].3) == ([(4, 16, "value:")])
+        let found = run("foo value: value\nbar\n", .Ruby19, .Always, 3.1)
+        assert found.len() == 1
+        assert found[0].message == OMIT_HASH_VALUE_MSG
+        assert found[0].edits == [(3, 4, "("), (4, 16, "value:"), (16, 16, ")")]
+        assert run("foo value: value\n", .Ruby19, .Always, 3.1)[0].edits == [(4, 16, "value:")]
     }
 }
 
 test "shorthand modifier requires value" {
     provide { prism.C, std.sys.Host, rx.Cache } {
-        let offs = run("foo value: value if bar\n", cfg(Style.Ruby19, Shorthand.Always, 3.1))
-        assert (offs.is_empty())
-        let offs = run("foo(value: value) if bar\n", cfg(Style.Ruby19, Shorthand.Always, 3.1))
-        assert (offs.len()) == 1
+        assert run("foo value: value if bar\n", .Ruby19, .Always, 3.1).is_empty()
+        assert run("foo(value: value) if bar\n", .Ruby19, .Always, 3.1).len() == 1
     }
 }
 
 test "shorthand never and keywords" {
     provide { prism.C, std.sys.Host, rx.Cache } {
-        let offs = run("f(a:, if:)\n", cfg(Style.Ruby19, Shorthand.Never, 3.1))
-        assert (offs.len()) == 1
-        assert (offs[0].3) == ([(2, 4, "a: a")])
+        let found = run("f(a:, if:)\n", .Ruby19, .Never, 3.1)
+        assert found.len() == 1
+        assert found[0].edits == [(2, 4, "a: a")]
     }
 }
