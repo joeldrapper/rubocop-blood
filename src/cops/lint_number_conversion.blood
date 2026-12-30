@@ -4,287 +4,190 @@ pub const COP_NAME: str = "Lint/NumberConversion"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNumberConversion), notes: "0 diffs: spec corpus, 5 repos own + default config, AllowedMethods, AllowedPatterns (strings, regexp, deprecated IgnoredMethods), AllowedClasses (custom, empty) on default repos, edge files (2.7, 3.3, 3.4); autocorrect -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus" }
 
-pub const METHODS: [[u8]; 4] = [b"to_i", b"to_f", b"to_c", b"to_r"]
+pub const AUTOCORRECTS: bool = true
 
-pub const CONVERSION_METHODS: [[u8]; 8] = [b"Integer", b"Float", b"Complex", b"Rational", b"to_i", b"to_f", b"to_c", b"to_r"]
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.LintNumberConversion(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        classes: allowed_classes(options)?,
+        it_blocks: config.it_block(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
 
-/// `MethodIdentifierPredicates.OPERATOR_METHODS`.
-pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
-
-/// `CONVERSION_METHOD_CLASS_MAPPING` formatted with `number_object`.
-pub fn correction(method: [u8], object: str) -> str {
-    match method {
-        k0_ if k0_ == b"to_i" => "Integer(${object}, 10)"
-        k1_ if k1_ == b"to_f" => "Float(${object})"
-        k2_ if k2_ == b"to_c" => "Complex(${object})"
-        _ => "Rational(${object})"
+/// The strings of `AllowedClasses`. In anything but an array, `include?` means
+/// something else, or raises.
+priv fn allowed_classes(options: rn.config.config.CopConfig) -> Result<Vec<str>, str> {
+    let classes: Vec<str> = []
+    match options.get("AllowedClasses") {
+        .None => {}
+        .Some(.Array(items)) => {
+            for item in items { if item is .Str(name) { classes.push(name.clone()) } }
+        }
+        .Some(other) => return .Err("AllowedClasses: ${other.inspect()}")
     }
+    .Ok(move classes)
 }
 
-pub fn message(current: str, corrected: str) -> str {
-    "Replace unsafe number conversion with number class parsing, instead of using `${current}`, use stricter `${corrected}`."
-}
-
-@derive(Copy)
-pub struct NumberConversion {
-
-}
-
-pub struct Cfg {
+pub struct Configured {
     allowed: rn.cops.mixins.allowed_methods.AllowedMethods
-    /// The string entries of `AllowedClasses` (`include?(name.to_s)`).
     classes: Vec<str>
-    ruby34: bool
+    it_blocks: bool
     whitequark: bool
 }
 
-pub fn NumberConversion.name(self_: NumberConversion) -> str from {} { COP_NAME }
-
-pub fn NumberConversion.native_autocorrect(self_: NumberConversion) -> bool { true }
-
-pub fn NumberConversion.configure(self_: NumberConversion, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    let allowed = (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
-    // `cop_config.fetch('AllowedClasses', []).include?(name.to_s)`: only
-    // an array behaves as a list (a string would be a substring test,
-    // `nil` would raise).
-    let classes = match cop_config.get("AllowedClasses") {
-        .None => []
-        .Some(rn.config.value.Value.Array(items)) => ({
-            let o5_: Vec<str> = []
-            for v in items {
-                let .Some(x4_) = match v {
-                    rn.config.value.Value.Str(s) => Option.Some(s.clone())
-                    _ => Option<str>.None
-                } else { continue }
-                o5_.push(x4_)
-            }
-            o5_
-        })
-        .Some(other) => return .Err("AllowedClasses: ${other.inspect()}")
-    }
-    .Ok(rn.cops.ConfiguredCop.LintNumberConversionCfg(Box.new(Cfg { allowed, classes, ruby34: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (w, w_cx) = (Walker { offenses: [], ignored: [], signs: Map.new() }, WalkerCx { cfg: self_, file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
+    let inspection = Inspection { cop, file, corrected: [], offenses: [] }
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
         let node = nodes.node(id)
-        match node {
-            k6_ if k6_.kind() == prism.Kind.CallNode => w.on_call(w_cx, rs.opt.unwrap(node.as_call_node()))
-            k7_ if k7_.kind() == prism.Kind.CallOperatorWriteNode => {
-                w.on_call_operator_write(w_cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+        let .Some(call) = node.as_call_node() else {
+            if rn.cops.util.attribute_read.of(node) is .Some(read) && is_conversion(read.name) {
+                inspection.check_conversion(id, read.receiver, read.name, read.is_safe_navigation, read.selector.end())
             }
-            k8_ if k8_.kind() == prism.Kind.CallOrWriteNode => {
-                w.on_call_or_write(w_cx, rs.opt.unwrap(node.as_call_or_write_node()))
-            }
-            _ => w.on_call_and_write(w_cx, rs.opt.unwrap(node.as_call_and_write_node()))
+            continue
+        }
+        let name = call.name().as_slice()
+        if call.receiver() is .Some(receiver) && is_conversion(name) && !rn.shapes.has_parser_args(call) {
+            inspection.check_conversion(id, receiver, name, call.is_safe_navigation(), rn.shapes.send_range(call).1)
+        } else {
+            inspection.check_symbol(id, call)
         }
     }
-    w.offenses
+    move inspection.offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
+/// `METHODS`: `to_i`, `to_f`, `to_c` and `to_r`.
+priv fn is_conversion(name: [u8]) -> bool { name.len() == 4 && name.starts_with(b"to_") && (name[3] == 'i' || name[3] == 'f' || name[3] == 'c' || name[3] == 'r') }
+
+/// `CONVERSION_METHOD_CLASS_MAPPING` for one of [is_conversion].
+priv fn strict_conversion(method: [u8], number: str) -> str {
+    match method[3] {
+        'i' => "Integer(${number}, 10)"
+        'f' => "Float(${number})"
+        'c' => "Complex(${number})"
+        _ => "Rational(${number})"
+    }
+}
+
+priv fn message(current: str, corrected: str) -> str { "Replace unsafe number conversion with number class parsing, instead of using `${current}`, use stricter `${corrected}`." }
+
+struct Inspection {
+    cop: view Configured
     file: view rn.cops.FileContext
-}
-
-pub struct Walker {
+    /// The ranges of the conversions corrected (`ignore_node`).
+    corrected: Vec<(u64, u64)>
     offenses: Vec<rn.offense.Offense>
-    /// Ranges of the ignored nodes (`ignore_node`).
-    ignored: Vec<(u64, u64)>
-    /// A folded literal's start to its spaced sign's start (whitequark).
-    signs: Map<u64, u64>
 }
 
-pub fn numeric(node: prism.Node) -> bool {
-    node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_source_line_node().is_some()
+/// Where the Parser node of node `id` starts.
+priv fn Inspection.start(inspection: Inspection, id: u32) -> u64 {
+    let nodes = inspection.file.nodes()
+    if inspection.cop.whitequark && rn.cops.util.folded_sign.above(nodes, id) is .Some(sign) { return sign.location().start() }
+    nodes.node(id).location().start()
 }
 
-/// Parser's `Node#receiver` (see the module docs).
-pub fn parser_receiver(node: prism.Node) -> Option<prism.Node> {
-    if node.as_call_node() is .Some(call) { return call.receiver() }
-    if node.as_def_node() is .Some(def) { return def.receiver() }
-    .None
-}
+/// `part_of_ignored_node?`
+priv fn Inspection.is_corrected(inspection: Inspection, begin: u64, end: u64) -> bool { std.slice.any(inspection.corrected, { range => range.0 <= begin && range.1 >= end }) }
 
-/// `const_name` of `top_receiver(node)`, when that is a constant.
-pub fn top_const_name(node: prism.Node) -> Option<str> {
-    match parser_receiver(node) {
-        .Some(r) => top_const_name(r)
-        .None => const_name(node)
+/// `handle_conversion_method`
+priv fn Inspection.check_conversion(mut inspection: Inspection, id: u32, receiver: prism.Node, method: [u8], is_safe_navigation: bool, end: u64) needs { rx.Cache } {
+    if inspection.cop.is_allowed_receiver(receiver) { return }
+    let begin = inspection.start(id)
+    let number = inspection.file.source.text(begin, receiver.location().end())
+    let corrected = strict_conversion(method, number)
+    let dot = if is_safe_navigation { "&." } else { "." }
+    let offense = rn.offense.Offense.new(COP_NAME, message("${number}${dot}${std.text.from_utf8_lossy(method)}", corrected), begin, end).with_severity(.Warning)
+    if inspection.file.enabled_lines(COP_NAME, begin, end) && !is_safe_navigation && !has_safe_navigation(receiver) && !inspection.is_corrected(begin, end) {
+        offense = (move offense).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(corrected))])
+        inspection.corrected.push((begin, end))
     }
+    inspection.offenses.push(move offense)
 }
 
-/// `const_name` of a Parser `const` node; `None` for any other node.
-pub fn const_name(node: prism.Node) -> Option<str> {
-    if node.as_constant_read_node() is .Some(c) {
-        return .Some(std.text.from_utf8_lossy(c.name().as_slice()).clone())
-    }
-    if node.as_source_encoding_node().is_some() { return .Some("Encoding::UTF_8") }
-    let path = (match node.as_constant_path_node() { .Some(t9_) => t9_, .None => return .None })
-    let short = ((match path.name() { .Some(n) => Option.Some(std.text.from_utf8_lossy(n.as_slice()).clone()), .None => Option<str>.None }) ?? "")
-    .Some(match path.parent() {
-        .Some(parent) => {
-            let ns = (const_name(parent) ?? "")
-            "${ns}::${short}"
+/// `handle_as_symbol`: `map(&:to_i)`, `send(:to_i)`.
+priv fn Inspection.check_symbol(mut inspection: Inspection, id: u32, call: prism.CallNode) {
+    let .Some(argument) = only_argument(call) else { return }
+    let .Some(symbol) = symbol_of(argument) else { return }
+    let method = symbol.unescaped()
+    if !is_conversion(method) || rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return }
+    let file = inspection.file
+    let (from, to) = (argument.location().start(), argument.location().end())
+    let (begin, end) = (inspection.start(id), rn.shapes.send_range(call).1)
+    let corrected = "{ |i| ${strict_conversion(method, "i")} }"
+    let offense = rn.offense.Offense.new(COP_NAME, message(file.source.text(from, to), corrected), begin, end).with_severity(.Warning)
+    if file.enabled_lines(COP_NAME, begin, end) && !inspection.is_corrected(begin, end) {
+        let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(from, to, std.bytes.of_str(corrected))]
+        // `remove_parentheses`
+        if call.opening_loc() is .Some(opening) && call.closing_loc() is .Some(closing) && closing.as_slice() == b")" {
+            edits = [rn.offense.Edit.replace(opening.start(), opening.end(), [' ']), rn.offense.Edit.replace(from, to, std.bytes.of_str(corrected)), rn.offense.Edit.remove(closing.start(), closing.end())]
         }
-        .None => short
-    })
+        offense = (move offense).corrected_by(move edits)
+    }
+    inspection.offenses.push(move offense)
 }
 
-/// Whether a safe-navigation send (`csend`) is anywhere in `node`'s subtree.
-pub fn has_csend(node: prism.Node) -> bool {
-    for at in node.index()..node.end() {
-        if is_csend(node.t.at(at)) { return true }
+/// The call's one Parser argument.
+priv fn only_argument(call: prism.CallNode) -> Option<prism.Node> {
+    let pass: Option<prism.Node> = if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { .Some(block) } else { .None }
+    let .Some(arguments) = call.arguments() else { return pass }
+    if arguments.arguments().len() == 1 && pass is .None { arguments.arguments().first() } else { .None }
+}
+
+/// The symbol of `:name` or `&:name`.
+priv fn symbol_of(argument: prism.Node) -> Option<prism.SymbolNode> {
+    if argument.as_block_argument_node() is .Some(pass) { return pass.expression()?.as_symbol_node() }
+    argument.as_symbol_node()
+}
+
+/// `allow_receiver?`
+priv fn Configured.is_allowed_receiver(cop: Configured, receiver: prism.Node) -> bool needs { rx.Cache } {
+    match receiver.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => return true
+        .ItLocalVariableReadNode => return !cop.it_blocks && cop.allowed.allowed("it")
+        .CallNode => {
+            if receiver.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() {
+                let name = call.name().as_slice()
+                if is_conversion(name) || name == b"Integer" || name == b"Float" || name == b"Complex" || name == b"Rational" { return true }
+                if cop.allowed.allowed(std.text.from_utf8_lossy(name)) { return true }
+            }
+        }
+        _ => {}
     }
+    !cop.classes.is_empty() && top_constant(receiver) is .Some(name) && cop.classes.contains(name)
+}
+
+/// `const_name` of `top_receiver`, when that is a constant.
+priv fn top_constant(node: prism.Node) -> Option<str> {
+    if node.as_call_node() is .Some(call) { return top_constant(call.receiver()?) }
+    if node.as_def_node() is .Some(definition) { return top_constant(definition.receiver()?) }
+    const_name(node)
+}
+
+/// `Node#const_name`
+priv fn const_name(node: prism.Node) -> Option<str> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(std.text.from_utf8_lossy(constant.name().as_slice())) }
+    if node.kind() == .SourceEncodingNode { return .Some("Encoding::UTF_8") }
+    let path = node.as_constant_path_node()?
+    let name = if path.name() is .Some(name) { std.text.from_utf8_lossy(name.as_slice()) } else { "" }
+    let .Some(parent) = path.parent() else { return .Some(name) }
+    .Some("${const_name(parent) ?? ""}::${name}")
+}
+
+/// Whether a `csend` is anywhere in `node`.
+priv fn has_safe_navigation(node: prism.Node) -> bool {
+    for index: u32 in node.index()..node.end() { if is_safe_navigation(node.t.at(index)) { return true } }
     false
 }
 
-pub fn is_csend(node: prism.Node) -> bool {
+priv fn is_safe_navigation(node: prism.Node) -> bool {
     match node.kind() {
-        .CallNode => rs.opt.unwrap(node.as_call_node()).is_safe_navigation()
-        .CallOperatorWriteNode => rs.opt.unwrap(node.as_call_operator_write_node()).is_safe_navigation()
-        .CallOrWriteNode => rs.opt.unwrap(node.as_call_or_write_node()).is_safe_navigation()
-        .CallAndWriteNode => rs.opt.unwrap(node.as_call_and_write_node()).is_safe_navigation()
-        .CallTargetNode => rs.opt.unwrap(node.as_call_target_node()).is_safe_navigation()
-        .IndexOperatorWriteNode => rs.opt.unwrap(node.as_index_operator_write_node()).is_safe_navigation()
-        .IndexOrWriteNode => rs.opt.unwrap(node.as_index_or_write_node()).is_safe_navigation()
-        .IndexAndWriteNode => rs.opt.unwrap(node.as_index_and_write_node()).is_safe_navigation()
+        .CallNode => node.as_call_node() is .Some(call) && call.is_safe_navigation()
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => rn.cops.util.attribute_read.of(node) is .Some(read) && read.is_safe_navigation
+        .CallTargetNode => node.as_call_target_node() is .Some(target) && target.is_safe_navigation()
+        .IndexOperatorWriteNode => node.as_index_operator_write_node() is .Some(write) && write.is_safe_navigation()
+        .IndexOrWriteNode => node.as_index_or_write_node() is .Some(write) && write.is_safe_navigation()
+        .IndexAndWriteNode => node.as_index_and_write_node() is .Some(write) && write.is_safe_navigation()
         _ => false
     }
-}
-
-pub fn edit(begin: u64, end: u64, text: str) -> rn.offense.Edit {
-    rn.offense.Edit { begin, end, replacement: std.bytes.of_str(text), replacement_json: Option<rn.offense.ReplacementJson>.None }
-}
-
-/// Parser's start for a node starting at `start`: a spaced sign
-/// folded into the literal there.
-pub fn Walker.start(self_: Walker, self__cx: WalkerCx, start: u64) -> u64 { (self_.signs.get_cloned(start) ?? start) }
-
-pub fn Walker.text(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> str {
-    let loc = node.location()
-    self__cx.file.source.text(self_.start(self__cx, loc.start()), loc.end()).clone()
-}
-
-/// `part_of_ignored_node?` for the range `begin..end`.
-pub fn Walker.part_of_ignored(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> bool {
-    self_.ignored.any({ p12_ =>
-        let (b, e) = p12_
-        b <= begin && e >= end
-    })
-}
-
-/// The method name of a Parser `send`/`csend` receiver, if it is one.
-pub fn Walker.call_name(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Vec<u8>> {
-    if node.as_call_node() is .Some(call) {
-        if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-        return .Some(call.name().as_slice().to_vec())
-    }
-    if !self__cx.cfg.ruby34 && node.as_it_local_variable_read_node().is_some() { return .Some(b"it".to_vec()) }
-    .None
-}
-
-pub fn Walker.allow_receiver(self_: Walker, self__cx: WalkerCx, receiver: prism.Node) -> bool needs { rx.Cache } {
-    if numeric(receiver) { return true }
-    if self_.call_name(self__cx, receiver) is .Some(name) && (rs.seq.contains(CONVERSION_METHODS, name) || self__cx.cfg.allowed.allowed(std.text.from_utf8_lossy(name))) { return true }
-    (match top_const_name(receiver) { .Some(n) => self__cx.cfg.classes.contains(n), .None => false })
-}
-
-/// `handle_conversion_method` for a send of `method` (one of
-/// `METHODS`) on `receiver`, covering `begin..end`.
-pub fn Walker.conversion(mut self_: Walker, self__cx: WalkerCx, receiver: prism.Node, method: [u8], csend: bool, begin: u64, end: u64) needs { rx.Cache } {
-    if self_.allow_receiver(self__cx, receiver) { return }
-    let recv = self_.text(self__cx, receiver)
-    let operator = if csend { "&." } else { "." }
-    let current = "${recv}${operator}${std.text.from_utf8_lossy(method)}"
-    let corrected = correction(method, recv)
-    let msg = message(current, corrected)
-    let edits: Option<Vec<rn.offense.Edit>> = .None
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) && !(csend || has_csend(receiver) || self_.part_of_ignored(self__cx, begin, end)) {
-        edits = .Some([(edit(begin, end, corrected))])
-        self_.ignored.push((begin, end))
-    }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, move edits))
-}
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { rx.Cache } {
-    let name = call.name()
-    let name = name.as_slice()
-    let block_arg = (match call.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None })
-    let args: Vec<prism.Node> = []
-    if call.arguments() is .Some(a) {
-        for arg in a.arguments().iter() { args.push(arg) }
-    }
-    let (begin, end) = rn.shapes.send_range(call)
-    let begin = self_.start(self__cx, begin)
-    if call.receiver() is .Some(receiver) && rs.seq.contains(METHODS, name) && args.is_empty() && block_arg.is_none() {
-        self_.conversion(self__cx, receiver, name, call.is_safe_navigation(), begin, end)
-        return
-    }
-    // `handle_as_symbol`.
-    if args.len() + (if block_arg.is_some() { 1u64 } else { 0u64 }) != 1 || rs.seq.contains(OPERATOR_METHODS, name) { return }
-    let (sym_loc, sym) = match (rs.seq.first(args), block_arg) {
-        (.Some(arg), _) => (arg.location(), arg.as_symbol_node())
-        (.None, .Some(ba)) => (ba.location(), (match ba.expression() { .Some(e) => e.as_symbol_node(), .None => Option<prism.SymbolNode>.None }))
-        (.None, .None) => return
-    }
-    let .Some(sym) = sym else { return }
-    let value = sym.unescaped()
-    if !rs.seq.contains(METHODS, value) { return }
-    let corrected = "{ |i| ${correction(value, "i")} }"
-    let sym_text = self__cx.file.source.text(sym_loc.start(), sym_loc.end()).clone()
-    let msg = message(sym_text, corrected)
-    let edits: Option<Vec<rn.offense.Edit>> = .None
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) && !self_.part_of_ignored(self__cx, begin, end) {
-        // `remove_parentheses` then the symbol; the corrector reports
-        // its edits in source order: `(`, symbol, `)`.
-        let sym_edit = edit(sym_loc.start(), sym_loc.end(), corrected)
-        let parens = match (call.opening_loc(), call.closing_loc()) {
-            (.Some(open), .Some(close)) if close.as_slice() == b")" => Option.Some((open, close))
-            _ => Option<(prism.Location, prism.Location)>.None
-        }
-        edits = .Some(match parens {
-            .Some((open, close)) => [(edit(open.start(), open.end(), " ")), sym_edit, (edit(close.start(), close.end(), ""))]
-            .None => [sym_edit]
-        })
-    }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, move edits))
-}
-
-pub fn Walker.on_call_operator_write(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOperatorWriteNode) needs { rx.Cache } {
-    let (.Some(receiver), .Some(message)) = (node.receiver(), node.message_loc()) else { return }
-    let name = node.read_name()
-    let name = name.as_slice()
-    if rs.seq.contains(METHODS, name) {
-        self_.conversion(self__cx, receiver, name, node.is_safe_navigation(), self_.start(self__cx, node.location().start()), message.end())
-    }
-}
-
-pub fn Walker.on_call_or_write(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOrWriteNode) needs { rx.Cache } {
-    let (.Some(receiver), .Some(message)) = (node.receiver(), node.message_loc()) else { return }
-    let name = node.read_name()
-    let name = name.as_slice()
-    if rs.seq.contains(METHODS, name) {
-        self_.conversion(self__cx, receiver, name, node.is_safe_navigation(), self_.start(self__cx, node.location().start()), message.end())
-    }
-}
-
-pub fn Walker.on_call_and_write(mut self_: Walker, self__cx: WalkerCx, node: prism.CallAndWriteNode) needs { rx.Cache } {
-    let (.Some(receiver), .Some(message)) = (node.receiver(), node.message_loc()) else { return }
-    let name = node.read_name()
-    let name = name.as_slice()
-    if rs.seq.contains(METHODS, name) {
-        self_.conversion(self__cx, receiver, name, node.is_safe_navigation(), self_.start(self__cx, node.location().start()), message.end())
-    }
-}
-
-pub fn Walker.on_call(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rx.Cache } {
-    if self__cx.cfg.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(node) is .Some((_, lit)) {
-        // Parser has no `-@` send here: the sign is the literal's.
-        let _ = self_.signs.insert(lit.location().start(), node.location().start())
-    } else { self_.on_send(self__cx, node) }
 }

@@ -4,475 +4,278 @@ pub const COP_NAME: str = "Lint/NonAtomicFileOperation"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNonAtomicFileOperation), notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures at Ruby 2.7 and 3.4 (modifier/elsif/unless-else/heredoc/comment/disable cases, ClobberingError, CRLF, ISO-8859-1 and Shift_JIS), difftest -a/-A on rails/mastodon/discourse and -A on the spec corpus; argument equality via util::ParserEq" }
 
-pub const MAKE_FORCE_METHODS: [[u8]; 3] = [b"makedirs", b"mkdir_p", b"mkpath"]
+pub const AUTOCORRECTS: bool = true
 
-pub const MAKE_METHODS: [[u8]; 1] = [b"mkdir"]
-
-pub const REMOVE_FORCE_METHODS: [[u8]; 2] = [b"rm_f", b"rm_rf"]
-
-pub const REMOVE_METHODS: [[u8]; 7] = [b"remove", b"delete", b"unlink", b"remove_file", b"rm", b"rmdir", b"safe_unlink"]
-
-pub const RECURSIVE_REMOVE_METHODS: [[u8]; 3] = [b"remove_dir", b"remove_entry", b"remove_entry_secure"]
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintNonAtomicFileOperation(Box.new(Configured {}))) }
 
 @derive(Copy)
-pub struct NonAtomicFileOperation {
+pub struct Configured {}
 
-}
-
-@derive(Copy)
-pub struct Cfg {
-
-}
-
-pub fn NonAtomicFileOperation.name(self_: NonAtomicFileOperation) -> str from {} { COP_NAME }
-
-pub fn NonAtomicFileOperation.configure(self_: NonAtomicFileOperation, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintNonAtomicFileOperationCfg(Box.new(Cfg {})))
-}
-
-pub fn NonAtomicFileOperation.native_autocorrect(self_: NonAtomicFileOperation) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let index = file.source.line_index()
-    let comment_lines: Vec<u64> = ({
-        let o1_: Vec<u64> = []
-        for c in file.parse.comments() {
-            let x0_ = index.line_of(c.location().start())
-            o1_.push(x0_)
-        }
-        o1_
-    })
-    rs.seq.sort_unstable(mut comment_lines)
-    let (w, w_cx) = (Walker { comment_lines, seen: Set.new(), offenses: [] }, WalkerCx { file })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
-        // A guard's IfNode/UnlessNode (an `in` pattern) is Parser's
-        // `if_guard`: its parts are visited, it is not an `if`.
-        if (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.InNode, .None => false }) { continue }
-        let node = nodes.node(id)
-        if node.as_if_node() is .Some(i) { w.on_if_node(w_cx, i) } else {
-            w.on_unless_node(w_cx, rs.opt.unwrap(node.as_unless_node()))
-        }
+    let inspection = Inspection { checks: Set.new(), offenses: [] }
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        // A guard (`in pattern if cond`) is an `if_guard` to Parser.
+        if nodes.parent_node(id) is .Some(parent) && parent.kind() == .InNode { continue }
+        let .Some(statement) = conditional(nodes.node(id)) else { continue }
+        // `allowable_use_with_if?`
+        let kind = statement.condition.kind()
+        if statement.has_else || kind == .AndNode || kind == .OrNode { continue }
+        if statement.condition.as_call_node() is .Some(call) { inspection.check(file, call, statement) }
+        if statement.body is .Some(body) && body.body().len() == 1 && body.body().at(0).as_call_node() is .Some(call) { inspection.check(file, call, statement) }
     }
-    w.offenses
+    move inspection.offenses
 }
 
-/// A Parser `if` node: a Prism IfNode or UnlessNode.
 @derive(Copy)
-pub struct Cond {
+struct Conditional {
     node: prism.Node
-    /// `loc.keyword` (`if`, `unless`, `elsif`; none for a ternary).
-    keyword: Option<(u64, u64)>
-    elsif: bool
-    predicate: prism.Node
-    /// The then-body (the `unless` body for an `unless`).
-    statements: Option<prism.StatementsNode>
-    has_else_branch: bool
-    end_keyword: Option<(u64, u64)>
+    /// None in a ternary.
+    keyword: Option<prism.Location>
+    condition: prism.Node
+    body: Option<prism.StatementsNode>
+    /// Whether an `elsif`, or an `else` with a body, follows.
+    has_else: bool
+    end_keyword: Option<prism.Location>
 }
 
-pub fn span(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-pub fn else_has_body(e: Option<prism.ElseNode>) -> bool {
-    (match e { .Some(e) => e.statements().is_some(), .None => false })
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(statement) {
+        return .Some(Conditional {
+            node,
+            keyword: .Some(statement.unless_keyword_loc()),
+            condition: statement.predicate(),
+            body: statement.statements(),
+            has_else: statement.else_clause() is .Some(clause) && clause.statements().is_some(),
+            end_keyword: statement.end_keyword_loc(),
+        })
+    }
+    let statement = node.as_if_node()?
+    .Some(Conditional {
+        node,
+        keyword: statement.if_keyword_loc(),
+        condition: statement.predicate(),
+        body: statement.statements(),
+        has_else: statement.subsequent() is .Some(next) && !(next.as_else_node() is .Some(clause) && clause.statements().is_none()),
+        end_keyword: statement.end_keyword_loc(),
+    })
 }
 
-pub fn force_method_name(name: [u8]) -> bool {
-    rs.seq.contains(MAKE_FORCE_METHODS, name) || rs.seq.contains(REMOVE_FORCE_METHODS, name)
+@derive(Copy, Eq)
+enum Operation {
+    /// `FileUtils.mkdir_p` or `rm_f` and their likes, already atomic.
+    Forced
+    Make
+    Remove
+    RemoveTree
 }
 
-pub fn file_operation(name: [u8]) -> bool {
-    rs.seq.contains(MAKE_METHODS, name) || force_method_name(name) || rs.seq.contains(REMOVE_METHODS, name) || rs.seq.contains(RECURSIVE_REMOVE_METHODS, name)
+priv fn operation(name: [u8]) -> Option<Operation> {
+    if is_one_of(name, ["makedirs", "mkdir_p", "mkpath", "rm_f", "rm_rf"]) { return .Some(.Forced) }
+    if name == b"mkdir" { return .Some(.Make) }
+    if is_one_of(name, ["remove", "delete", "unlink", "remove_file", "rm", "rmdir", "safe_unlink"]) { return .Some(.Remove) }
+    if is_one_of(name, ["remove_dir", "remove_entry", "remove_entry_secure"]) { return .Some(.RemoveTree) }
+    .None
 }
 
-pub fn replacement_method(name: [u8]) -> [u8] {
-    if rs.seq.contains(MAKE_METHODS, name) { b"mkdir_p" } else if rs.seq.contains(REMOVE_METHODS, name) { b"rm_f" } else if rs.seq.contains(RECURSIVE_REMOVE_METHODS, name) { b"rm_rf" } else { name }
+priv fn is_one_of(name: [u8], names: [str]) -> bool { std.slice.any(names, { other => std.bytes.of_str(other) == name }) }
+
+/// `replacement_method`
+priv fn Operation.replacement(operation: Operation, name: [u8]) -> str {
+    match operation {
+        .Forced => std.text.from_utf8_lossy(name)
+        .Make => "mkdir_p"
+        .Remove => "rm_f"
+        .RemoveTree => "rm_rf"
+    }
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    comment_lines: Vec<u64>
-    seen: Set<(u64, u64)>
+struct Inspection {
+    /// Where the existence checks reported start: an `if` may hold two operations.
+    checks: Set<u64>
     offenses: Vec<rn.offense.Offense>
 }
 
-pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, cond: Cond) needs { rn.cops.Report, std.sys.Env } {
-    // `allowable_use_with_if?`
-    let pred = cond.predicate
-    if pred.as_and_node().is_some() || pred.as_or_node().is_some() || cond.has_else_branch { return }
-    // The `if`'s Parser children that are sends, in Parser's order.
-    let sends: Vec<prism.CallNode> = []
-    if pred.as_call_node() is .Some(c) { sends.push(c) }
-    if cond.statements is .Some(s) {
-        let body = s.body()
-        if body.len() == 1 && (match body.first() { .Some(n) => n.as_call_node(), .None => Option<prism.CallNode>.None }) is .Some(c) { sends.push(c) }
+/// `on_send` for a condition or a body.
+priv fn Inspection.check(mut inspection: Inspection, file: rn.cops.FileContext, call: prism.CallNode, statement: Conditional) needs { rn.cops.Report, std.sys.Env } {
+    let name = call.name().as_slice()
+    let .Some(operation) = operation(name) else { return }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return }
+    if !(call.receiver() is .Some(receiver) && rn.shapes.is_const(receiver)) || has_force(call.as_node(), .FalseNode) { return }
+    let .Some(exist) = first_exist(statement.node) else { return }
+    let .Some(exist) = statement.node.t.at(exist).as_call_node() else { return }
+    if !has_same_first_argument(file, exist, call) { return }
+
+    let is_forced = operation == .Forced || std.slice.any(rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()), { argument => has_force(argument, .TrueNode) })
+    let (call_begin, call_end) = rn.shapes.send_range(call)
+    if !is_forced {
+        let message = "Use atomic file operation method `FileUtils.${operation.replacement(name)}`."
+        inspection.offenses.push(rn.offense.Offense.new(COP_NAME, move message, call_begin, call_end).with_severity(.Warning))
     }
-    for send in sends { self_.on_send(self__cx, send, cond) }
-}
 
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode, parent: Cond) needs { rn.cops.Report, std.sys.Env } {
-    if node.is_safe_navigation() || (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || !file_operation(node.name().as_slice()) || !(match node.receiver() { .Some(r) => rn.shapes.is_const(r), .None => false }) { return }
-    if search_pair(node.as_node(), false) { return }
-    let .Some(exist) = first_exist_node(parent.node) else { return }
-    let eq = self_.parser_eq(self__cx)
-    if on_send_first(eq, exist) != on_send_first(eq, node) { return }
-    self_.register_offense(self__cx, node, exist, parent)
-}
-
-/// Parser `==` for this file's nodes (`__FILE__` is its path, `- 1` a numeric
-/// literal under parser_whitequark, literals transcoded to UTF-8).
-pub fn Walker.parser_eq(self_: Walker, self__cx: WalkerCx) -> rn.cops.util.parser_eq.ParserEq {
-    let enc = self__cx.file.source.encoding()
-    rn.cops.util.parser_eq.ParserEq { src: self__cx.file.source.raw, file_path: Option.Some(self__cx.file.path), fold_signed_numeric: self__cx.file.config.parser_engine() != "parser_prism", stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }
-}
-
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, move message: str, begin: u64, end: u64, move corrector: Option<rn.corrector.Corrector>) {
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, (match corrector { .Some(_) => Option<Vec<rn.offense.Edit>>.Some([]), .None => Option<Vec<rn.offense.Edit>>.None }))
-    o.corrector = corrector
-    self_.offenses.push(move o)
-}
-
-pub fn Walker.register_offense(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode, exist: prism.CallNode, parent: Cond) needs { rn.cops.Report } {
-    let name = node.name()
-    let name = name.as_slice()
-    let force = force_method(node)
-    let (nb, ne) = rn.shapes.send_range(node)
-    if !force && self_.seen.insert((nb, ne)) {
-        let msg = "Use atomic file operation method `FileUtils.${std.text.from_utf8_lossy(replacement_method(name))}`."
-        self_.add(self__cx, move msg, nb, ne, Option<rn.corrector.Corrector>.None)
-    }
-    let .Some((begin, _)) = parent.keyword else { return }
-    let end = parent.predicate.location().end()
-    if !self_.seen.insert((begin, end)) { return }
-    let src = self__cx.file.source
-    let (rb, re) = const_name_range(rs.opt.unwrap(exist.receiver()))
-    let sel = rs.opt.unwrap(exist.message_loc())
-    let msg = "Remove unnecessary existence check `${src.text(rb, re)}.${src.text(sel.start(), sel.end())}`."
-    if !self__cx.file.enabled_lines(COP_NAME, begin, end) {
-        self_.add(self__cx, move msg, begin, end, Option<rn.corrector.Corrector>.None)
+    let .Some(keyword) = statement.keyword else { return }
+    let (begin, end) = (keyword.start(), statement.condition.location().end())
+    if !inspection.checks.insert(begin) { return }
+    let offense = rn.offense.Offense.new(COP_NAME, check_message(file, exist), begin, end).with_severity(.Warning)
+    if !file.enabled_lines(COP_NAME, begin, end) || !is_correctable(file, call, statement) {
+        inspection.offenses.push(move offense)
         return
     }
-    if !self_.autocorrectable(self__cx, node, parent) {
-        self_.add(self__cx, move msg, begin, end, Option<rn.corrector.Corrector>.None)
-        return
+    match correction(file, call, statement, if is_forced { .None } else { .Some(operation) }) {
+        .Ok(corrector) => inspection.offenses.push((move offense).corrected_with(move corrector))
+        .Err(_) => file.cop_error(rn.cops.CopError {
+            cop: COP_NAME,
+            line: .Some(rn.cops.util.line0(file.source, call_begin) + 1),
+            column: .Some(rn.cops.util.column(file.source, call_begin)),
+            class: "Parser::ClobberingError",
+            message: "Parser::Source::TreeRewriter detected clobbering",
+        })
     }
-    match self_.autocorrect(self__cx, node, (begin, end), parent, force) {
-        .Ok(c) => self_.add(self__cx, move msg, begin, end, Option.Some(move c))
-        .Err(()) => {
-            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, nb) + 1), column: Option.Some(rn.cops.util.column(src, nb)), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
-        }
+}
+
+/// The message about `File.exist?`, which leaves out a leading `::`.
+priv fn check_message(file: rn.cops.FileContext, exist: prism.CallNode) -> str {
+    let class = if exist.receiver() is .Some(receiver) { constant_name(receiver) } else { exist.location() }
+    let selector = exist.message_loc() ?? class
+    "Remove unnecessary existence check `${file.source.text(class.start(), class.end())}.${file.source.text(selector.start(), selector.end())}`."
+}
+
+priv fn constant_name(constant: prism.Node) -> prism.Location { if constant.as_constant_path_node() is .Some(path) { path.name_loc() } else { constant.location() } }
+
+/// Whether both calls have the same first argument, or none.
+priv fn has_same_first_argument(file: rn.cops.FileContext, exist: prism.CallNode, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    let ours = rn.cops.util.parser_eq.parser_args(exist.arguments(), exist.block())
+    let theirs = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if ours.is_empty() || theirs.is_empty() { return ours.is_empty() && theirs.is_empty() }
+    ours[0].kind() == theirs[0].kind() && {
+        let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+        eq.sexp(ours[0]) == eq.sexp(theirs[0])
     }
 }
 
-pub fn Walker.autocorrectable(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, parent: Cond) -> bool {
-    if parent.elsif { return false }
-    let .Some(end_kw) = parent.end_keyword else {
-        // `modifier_form?`
-        return true
+/// The index of the first `send_exist_node`, in the order of Parser's tree:
+/// `(send (const {cbase nil?} {:FileTest :File :Dir :Shell}) {:exist? :exists?} ...)`.
+priv fn first_exist(node: prism.Node) -> Option<u32> {
+    if node.as_call_node() is .Some(call) && is_exist(call) { return .Some(node.index()) }
+    if node.kind() == .UnlessNode || node.kind() == .InNode {
+        for child in in_parser_order(node) { if first_exist(child) is .Some(found) { return .Some(found) } }
+        return .None
     }
-    if !self_.code_after_end(self__cx, end_kw) { return true }
-    if (match node.closing_loc() { .Some(c) => c.as_slice() != b")", .None => true }) || last_heredoc_end_pos(node).is_some() { return false }
-    let (b, e) = self_.body_to_end_range(self__cx, node, end_kw)
-    !self_.contains_comment(self__cx, b, e)
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if first_exist(child) is .Some(found) { return .Some(found) }
+        at = child.end()
+    }
+    .None
 }
 
-pub fn Walker.code_after_end(self_: Walker, self__cx: WalkerCx, a2_: (u64, u64)) -> bool {
-    let (_, start) = a2_
-    let src = self__cx.file.source.raw
-    let stop = rn.cops.util.line_end_of(src, start)
-    let rest = src[start..std.num.max(stop, start)]
-    let rest: Vec<u8> = ({
-        let o4_: Vec<u8> = []
-        let on6_ = false
-        for q5_ in rest {
-            if !on6_ {
-                let b = q5_
-                if rn.cops.util.is_space(b) { continue }
-                on6_ = true
-            }
-            let x3_ = q5_
-            o4_.push(x3_)
+/// The parts of an `unless` or an `in`, which Prism orders differently.
+priv fn in_parser_order(node: prism.Node) -> Vec<prism.Node> {
+    let parts: Vec<prism.Node> = []
+    if node.as_unless_node() is .Some(statement) {
+        parts.push(statement.predicate())
+        if statement.else_clause() is .Some(clause) { parts.push(clause.as_node()) }
+        if statement.statements() is .Some(body) { parts.push(body.as_node()) }
+    } else if node.as_in_node() is .Some(branch) {
+        // Prism has a pattern in its guard, after the condition.
+        let pattern = branch.pattern()
+        if pattern.as_if_node() is .Some(guard) {
+            if guard.statements() is .Some(guarded) { parts.push(guarded.as_node()) }
+            parts.push(guard.predicate())
+        } else if pattern.as_unless_node() is .Some(guard) {
+            if guard.statements() is .Some(guarded) { parts.push(guarded.as_node()) }
+            parts.push(guard.predicate())
+        } else {
+            parts.push(pattern)
         }
-        o4_
-    })
-    !(rest.is_empty() || rest[0] == '#')
+        if branch.statements() is .Some(body) { parts.push(body.as_node()) }
+    }
+    move parts
 }
 
-pub fn Walker.body_to_end_range(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, a7_: (u64, u64)) -> (u64, u64) {
-    let (_, kw_end) = a7_
-    let node_end = rn.shapes.send_range(node).1
-    let begin = (match last_heredoc_end_pos(node) { .Some(h) => std.num.max(h, node_end), .None => node_end })
-    (begin, kw_end)
+priv fn is_exist(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"exist?" || name == b"exists?") && !call.is_safe_navigation() && call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"FileTest", b"File", b"Dir", b"Shell"])
 }
 
-pub fn Walker.contains_comment(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> bool {
-    let src = self__cx.file.source
-    let (first, last) = (rn.cops.util.line0(src, begin), rn.cops.util.line0(src, end))
-    let i = rs.seq.partition_point(self_.comment_lines, { l => l < first })
-    (match rs.seq.get(self_.comment_lines, i) { .Some(l) => l <= last, .None => false })
+/// Whether a `force: true`, or `force: false`, is anywhere in `node`.
+priv fn has_force(node: prism.Node, value: prism.Kind) -> bool {
+    for index: u32 in node.index()..node.end() {
+        if node.t.at(index).as_assoc_node() is .Some(pair) && pair.value().kind() == value && pair.key().as_symbol_node() is .Some(key) && key.unescaped() == b"force" { return true }
+    }
+    false
 }
 
-pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, a8_: (u64, u64), parent: Cond, force: bool) -> Result<rn.corrector.Corrector, ()> {
-    let (begin, end) = a8_
-    let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-    (match (match c.remove(begin, end) { .Ok(v10_) => Result<(), ()>.Ok(v10_), .Err(_u11_) => Result<(), ()>.Err(()) }) { .Ok(t9_) => t9_, .Err(e_) => return .Err(e_) })
-    if !force {
-        let recv = rs.opt.unwrap(node.receiver())
-        let name_loc = match recv.as_constant_path_node() {
-            .Some(p) => p.name_loc()
-            .None => recv.location()
-        }
-        (match (match c.replace(name_loc.start(), name_loc.end(), "FileUtils") { .Ok(v13_) => Result<(), ()>.Ok(v13_), .Err(_u14_) => Result<(), ()>.Err(()) }) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) })
-        let sel = rs.opt.unwrap(node.message_loc())
-        let name = node.name()
-        (match (match c.replace(sel.start(), sel.end(), replacement_method(name.as_slice())) { .Ok(v16_) => Result<(), ()>.Ok(v16_), .Err(_u17_) => Result<(), ()>.Err(()) }) { .Ok(t15_) => t15_, .Err(e_) => return .Err(e_) })
-        let args = rn.cops.util.parser_eq.parser_args(node.arguments(), node.block())
+/// `autocorrectable?`
+priv fn is_correctable(file: rn.cops.FileContext, call: prism.CallNode, statement: Conditional) -> bool {
+    if statement.keyword is .Some(keyword) && keyword.as_slice() == b"elsif" { return false }
+    let .Some(end_keyword) = statement.end_keyword else { return true }
+    if !has_code_after(file.source.raw, end_keyword.end()) { return true }
+    if !(call.closing_loc() is .Some(closing) && closing.as_slice() == b")") || last_heredoc_end(call).is_some() { return false }
+    !rn.cops.mixins.comments_help.contains_comment(file.parse, body_end(call), end_keyword.end())
+}
+
+priv fn has_code_after(source: [u8], at: u64) -> bool {
+    let i = at
+    let stop = rn.cops.util.line_end_of(source, at)
+    while i < stop && rn.cops.util.is_space(source[i]) { i += 1 }
+    i < stop && source[i] != '#'
+}
+
+/// Where the call ends, with its heredocs.
+priv fn body_end(call: prism.CallNode) -> u64 { std.num.max(rn.shapes.send_range(call).1, last_heredoc_end(call) ?? 0) }
+
+/// `last_heredoc_end_pos`: where the last terminator of a heredoc in the call ends.
+priv fn last_heredoc_end(call: prism.CallNode) -> Option<u64> {
+    let node = call.as_node()
+    let last: Option<u64> = .None
+    for index: u32 in node.index()..node.end() {
+        let .Some(end) = heredoc_end(node.t.at(index)) else { continue }
+        last = .Some(std.num.max(end, last ?? 0))
+    }
+    last
+}
+
+priv fn heredoc_end(node: prism.Node) -> Option<u64> {
+    if node.as_string_node() is .Some(string) { return terminator_end(string.opening_loc()?, string.closing_loc()?) }
+    if node.as_interpolated_string_node() is .Some(string) { return terminator_end(string.opening_loc()?, string.closing_loc()?) }
+    if node.as_x_string_node() is .Some(string) { return terminator_end(string.opening_loc(), string.closing_loc()) }
+    let string = node.as_interpolated_x_string_node()?
+    terminator_end(string.opening_loc(), string.closing_loc())
+}
+
+priv fn terminator_end(opening: prism.Location, closing: prism.Location) -> Option<u64> {
+    if !opening.as_slice().starts_with(b"<<") { return .None }
+    let newline: u64 = if closing.as_slice().ends_with(b"\r\n") { 2 } else if closing.as_slice().ends_with(b"\n") { 1 } else { 0 }
+    .Some(closing.end() - newline)
+}
+
+/// `autocorrect`: removes the check, and calls `FileUtils` unless the operation is
+/// forced already (`operation` is None).
+priv fn correction(file: rn.cops.FileContext, call: prism.CallNode, statement: Conditional, operation: Option<Operation>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let keyword = if statement.keyword is .Some(keyword) { keyword.start() } else { 0 }
+    corrector.remove(keyword, statement.condition.location().end())?
+    if operation is .Some(operation) && call.receiver() is .Some(receiver) && call.message_loc() is .Some(selector) {
+        let class = constant_name(receiver)
+        corrector.replace(class.start(), class.end(), "FileUtils")?
+        corrector.replace(selector.start(), selector.end(), operation.replacement(call.name().as_slice()))?
         // `require_mode_keyword?`
-        if rn.shapes.is_global_const(recv, [b"Dir"]) && replacement_method(name.as_slice()) == b"mkdir_p" && args.len() == 2 {
-            let last = args[1].location()
-            (match (match c.insert_before(last.start(), last.end(), "mode: ") { .Ok(v19_) => Result<(), ()>.Ok(v19_), .Err(_u20_) => Result<(), ()>.Err(()) }) { .Ok(t18_) => t18_, .Err(e_) => return .Err(e_) })
+        let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        if operation == .Make && arguments.len() == 2 && rn.shapes.is_global_const(receiver, [b"Dir"]) {
+            let mode = arguments[1].location()
+            corrector.insert_before(mode.start(), mode.end(), "mode: ")?
         }
     }
-    let node_end = rn.shapes.send_range(node).1
-    match parent.end_keyword {
-        .None => {
-            let kw = rs.opt.unwrap(parent.keyword).0
-            (match (match c.remove(std.num.min(node_end, kw), std.num.max(node_end, kw)) { .Ok(v22_) => Result<(), ()>.Ok(v22_), .Err(_u23_) => Result<(), ()>.Err(()) }) { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })
-        }
-        .Some(end_kw) => {
-            // `end_keyword_range`
-            let (b, e) = self_.body_to_end_range(self__cx, node, end_kw)
-            let (b, e) = if self_.contains_comment(self__cx, b, e) { end_kw } else { (b, e) }
-            (match (match c.remove(b, e) { .Ok(v25_) => Result<(), ()>.Ok(v25_), .Err(_u26_) => Result<(), ()>.Err(()) }) { .Ok(t24_) => t24_, .Err(e_) => return .Err(e_) })
-        }
+    let .Some(end_keyword) = statement.end_keyword else {
+        let call_end = rn.shapes.send_range(call).1
+        corrector.remove(std.num.min(call_end, keyword), std.num.max(call_end, keyword))?
+        return .Ok(move corrector)
     }
-    .Ok(move c)
-}
-
-/// `force_method?`: a forcing method name, or a `force: true` pair in an
-/// argument.
-pub fn force_method(node: prism.CallNode) -> bool {
-    force_method_name(node.name().as_slice()) || rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()).any({ a => search_pair(a, true) })
-}
-
-/// The name of the `exist?` receiver (`(const {cbase nil?} $_)`), as a
-/// source range.
-pub fn const_name_range(node: prism.Node) -> (u64, u64) {
-    match node.as_constant_path_node() {
-        .Some(p) => span(p.name_loc())
-        .None => span(node.location())
-    }
-}
-
-/// `(send (const {cbase nil?} {:FileTest :File :Dir :Shell}) {:exist? :exists?} ...)`
-pub fn exist_send(call: prism.CallNode) -> bool {
-    !call.is_safe_navigation() && match (call.name().as_slice()) {
-        k29_ if (k29_ == b"exist?" || k29_ == b"exists?") => true
-        _ => false
-    } && (match call.receiver() { .Some(r) => rn.shapes.is_global_const(r, [b"FileTest", b"File", b"Dir", b"Shell"]), .None => false })
-}
-
-/// The first `exist?` send in a pre-order walk of `node` in Parser's child
-/// order.
-pub fn first_exist_node(node: prism.Node) -> Option<prism.CallNode> {
-    let s = ExistSearch { found: Option<prism.CallNode>.None }
-    s.visit(node)
-    s.found
-}
-
-@derive(Copy)
-pub struct ExistSearch {
-    found: Option<prism.CallNode>
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn ExistSearch.visit(mut self_: ExistSearch, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn ExistSearch.visit_direct(mut self_: ExistSearch, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
-        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
-        .InNode => self_.visit_in_node(rs.opt.unwrap(node.as_in_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn ExistSearch.visit_below(mut self_: ExistSearch, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn ExistSearch.visit_call_node(mut self_: ExistSearch, node: prism.CallNode) {
-    if self_.found.is_some() { return }
-    if exist_send(node) {
-        self_.found = node.as_node().as_call_node()
-        return
-    }
-    self_.visit_below(node.as_node())
-}
-
-pub fn ExistSearch.visit_unless_node(mut self_: ExistSearch, node: prism.UnlessNode) {
-    if self_.found.is_some() { return }
-    // Parser: `(if cond else_body unless_body)`.
-    self_.visit(node.predicate())
-    if node.else_clause() is .Some(e) { self_.visit_direct(e.as_node()) }
-    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
-}
-
-pub fn ExistSearch.visit_in_node(mut self_: ExistSearch, node: prism.InNode) {
-    if self_.found.is_some() { return }
-    // Parser: `(in_pattern pattern (if_guard cond) body)`.
-    let pattern = node.pattern()
-    let guard = if pattern.as_if_node() is .Some(i) { Option.Some((i.predicate(), i.statements())) } else {
-        (match pattern.as_unless_node() { .Some(u) => Option.Some((u.predicate(), u.statements())), .None => Option<(prism.Node, Option<prism.StatementsNode>)>.None })
-    }
-    match guard {
-        .Some((pred, stmts)) => {
-            if stmts is .Some(s) { self_.visit_direct(s.as_node()) }
-            self_.visit(pred)
-        }
-        .None => self_.visit(pattern)
-    }
-    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
-}
-
-/// `def_node_search` for `(pair (sym :force) (:true))` (or `(:false)`).
-pub fn search_pair(node: prism.Node, value: bool) -> bool {
-    let s = PairSearch { value, found: false }
-    s.visit(node)
-    s.found
-}
-
-@derive(Copy)
-pub struct PairSearch {
-    value: bool
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn PairSearch.visit(mut self_: PairSearch, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn PairSearch.visit_direct(mut self_: PairSearch, node: prism.Node) {
-    match node.kind() {
-        .AssocNode => self_.visit_assoc_node(rs.opt.unwrap(node.as_assoc_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn PairSearch.visit_below(mut self_: PairSearch, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn PairSearch.visit_assoc_node(mut self_: PairSearch, node: prism.AssocNode) {
-    let key = node.key()
-    let v = node.value()
-    let matches = (match key.as_symbol_node() { .Some(s) => s.unescaped() == b"force", .None => false }) && if self_.value { v.as_true_node().is_some() } else { v.as_false_node().is_some() }
-    if matches {
-        self_.found = true
-        return
-    }
-    self_.visit_below(node.as_node())
-}
-
-/// `last_heredoc_end_pos`: the end of the last heredoc terminator among the
-/// send's descendants.
-pub fn last_heredoc_end_pos(node: prism.CallNode) -> Option<u64> {
-    let s = HeredocSearch { max: Option<u64>.None }
-    s.visit_direct(node.as_node())
-    s.max
-}
-
-@derive(Copy)
-pub struct HeredocSearch {
-    max: Option<u64>
-}
-
-pub fn HeredocSearch.note(mut self_: HeredocSearch, opening: Option<prism.Location>, closing: Option<prism.Location>) {
-    if !(match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false }) { return }
-    let .Some(c) = closing else { return }
-    let text = c.as_slice()
-    let end = c.end()
-    if text.ends_with(b"\r\n") { end -= 2 } else if text.ends_with(b"\n") { end -= 1 }
-    self_.max = Option.Some((match self_.max { .Some(m) => std.num.max(m, end), .None => end }))
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn HeredocSearch.visit(mut self_: HeredocSearch, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn HeredocSearch.visit_direct(mut self_: HeredocSearch, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn HeredocSearch.visit_below(mut self_: HeredocSearch, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn HeredocSearch.visit_string_node(mut self_: HeredocSearch, node: prism.StringNode) {
-    self_.note(node.opening_loc(), node.closing_loc())
-    self_.visit_below(node.as_node())
-}
-
-pub fn HeredocSearch.visit_interpolated_string_node(mut self_: HeredocSearch, node: prism.InterpolatedStringNode) {
-    self_.note(node.opening_loc(), node.closing_loc())
-    self_.visit_below(node.as_node())
-}
-
-pub fn HeredocSearch.visit_x_string_node(mut self_: HeredocSearch, node: prism.XStringNode) {
-    self_.note(Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
-    self_.visit_below(node.as_node())
-}
-
-pub fn HeredocSearch.visit_interpolated_x_string_node(mut self_: HeredocSearch, node: prism.InterpolatedXStringNode) {
-    self_.note(Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
-    self_.visit_below(node.as_node())
-}
-
-pub fn Walker.on_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) needs { rn.cops.Report, std.sys.Env } {
-    let has_else_branch = match node.subsequent() {
-        .None => false
-        .Some(s) => s.as_if_node().is_some() || else_has_body(s.as_else_node())
-    }
-    self_.on_if(self__cx, Cond { node: node.as_node(), keyword: (match node.if_keyword_loc() { .Some(l) => Option.Some(span(l)), .None => Option<(u64, u64)>.None }), elsif: (match node.if_keyword_loc() { .Some(l) => l.as_slice() == b"elsif", .None => false }), predicate: node.predicate(), statements: node.statements(), has_else_branch, end_keyword: (match node.end_keyword_loc() { .Some(l) => Option.Some(span(l)), .None => Option<(u64, u64)>.None }) })
-}
-
-pub fn Walker.on_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) needs { rn.cops.Report, std.sys.Env } {
-    self_.on_if(self__cx, Cond { node: node.as_node(), keyword: Option.Some(span(node.unless_keyword_loc())), elsif: false, predicate: node.predicate(), statements: node.statements(), has_else_branch: else_has_body(node.else_clause()), end_keyword: (match node.end_keyword_loc() { .Some(l) => Option.Some(span(l)), .None => Option<(u64, u64)>.None }) })
-}
-
-pub fn on_send_first(eq: rn.cops.util.parser_eq.ParserEq, c: prism.CallNode) -> Option<Vec<u8>> needs { std.sys.Env } {
-    (match rs.seq.first(rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())) { .Some(n) => Option<Vec<u8>>.Some(eq.sexp(n)), .None => Option<Vec<u8>>.None })
+    // `end_keyword_range`
+    let begin = body_end(call)
+    if rn.cops.mixins.comments_help.contains_comment(file.parse, begin, end_keyword.end()) { begin = end_keyword.start() }
+    corrector.remove(begin, end_keyword.end())?
+    .Ok(move corrector)
 }

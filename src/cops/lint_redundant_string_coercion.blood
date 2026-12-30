@@ -4,110 +4,58 @@ pub const COP_NAME: str = "Lint/RedundantStringCoercion"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantStringCoercion), notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec (own and default config); autocorrect -a/-A on rails, mastodon, discourse and the spec suite (no options)" }
 
-pub const MSG_DEFAULT: str = "Redundant use of `Object#to_s` in "
+pub const AUTOCORRECTS: bool = true
 
-pub const MSG_SELF: str = "Use `self` instead of `Object#to_s` in "
-
-@derive(Copy)
-pub struct RedundantStringCoercion {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantStringCoercion(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// parser_whitequark: spaced signs fold into numeric literals.
+pub struct Configured {
     whitequark: bool
 }
 
-pub fn RedundantStringCoercion.name(self_: RedundantStringCoercion) -> str from {} { COP_NAME }
-
-pub fn RedundantStringCoercion.configure(self_: RedundantStringCoercion, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRedundantStringCoercionCfg(Box.new(Cfg { whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn RedundantStringCoercion.native_autocorrect(self_: RedundantStringCoercion) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { whitequark: self_.whitequark, offenses: [] }, WalkerCx { source: file.source })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.EmbeddedStatementsNode, prism.Kind.CallNode]) {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.EmbeddedStatementsNode, .CallNode]) {
         let node = nodes.node(id)
-        if node.as_embedded_statements_node() is .Some(n) { w.on_interpolation(w_cx, n) } else if node.as_call_node() is .Some(n) { w.on_send(w_cx, n) }
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    source: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    whitequark: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `(call _ :to_s)`: a `to_s` call with no Parser arguments and no literal
-/// block.
-pub fn to_s_without_args(call: prism.CallNode) -> bool {
-    call.name().as_slice() == b"to_s" && call.arguments().is_none() && call.block().is_none()
-}
-
-/// `(call _ :to_s)` for the Parser node of `node`, and the start of a
-/// spaced sign folded into its leftmost literal (whitequark).
-pub fn Walker.to_s_call(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<(prism.CallNode, Option<u64>)> {
-    let call = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
-    if self_.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
-        let start = call.location().start()
-        return (match (match operand.as_call_node() { .Some(x2_) if (match x2_ { x1_ => to_s_without_args(x1_) }) => Option.Some(x2_), _ => Option<prism.CallNode>.None }) { .Some(c) => Option.Some((c, Option.Some(start))), .None => Option<(prism.CallNode, Option<u64>)>.None })
-    }
-    (if to_s_without_args(call) { Option.Some((call, Option<u64>.None)) } else { Option<(prism.CallNode, Option<u64>)>.None })
-}
-
-pub fn Walker.register_offense(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, sign: Option<u64>, context: str) {
-    let .Some(selector) = call.message_loc() else { return }
-    let (begin, end) = (selector.start(), selector.end())
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let receiver = call.receiver()
-    let template = if receiver.is_some() { MSG_DEFAULT } else { MSG_SELF }
-    let replacement: Vec<u8> = match receiver {
-        .Some(r) => {
-            let l = r.location()
-            let out: Vec<u8> = Vec.new()
-            let start = (sign ?? l.start())
-            self__cx.source.buffer_bytes(start, l.end(), mut out)
-            out
+        if node.as_embedded_statements_node() is .Some(interpolation) {
+            if interpolation.statements() is .Some(statements) && statements.body().last() is .Some(last) { cop.check(file, last, "interpolation", mut offenses) }
+        } else if node.as_call_node() is .Some(call) && is_output(call) && call.arguments() is .Some(arguments) {
+            let context = "`${std.text.from_utf8_lossy(call.name().as_slice())}`"
+            let list = arguments.arguments()
+            for i in 0..list.len() { cop.check(file, list.at(i), context, mut offenses) }
         }
-        .None => b"self".to_vec()
     }
-    let loc = call.location()
-    let edit = rn.offense.Edit { begin: (sign ?? loc.start()), end: loc.end(), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "${template}${context}.", begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+    move offenses
 }
 
-pub fn Walker.on_interpolation(mut self_: Walker, self__cx: WalkerCx, node: prism.EmbeddedStatementsNode) {
-    let .Some(last) = (match node.statements() { .Some(s) => ({
-        let o6_: Option<prism.Node> = .None
-        for x5_ in s.body().iter() { o6_ = .Some(x5_) }
-        o6_
-    }), .None => Option<prism.Node>.None }) else { return }
-    if self_.to_s_call(self__cx, last) is .Some((call, sign)) {
-        self_.register_offense(self__cx, call, sign, "interpolation")
-    }
+/// `RESTRICT_ON_SEND`, without a receiver.
+priv fn is_output(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"print" || name == b"puts" || name == b"warn") && call.receiver().is_none()
 }
 
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
-    if node.receiver().is_some() { return }
-    let name = node.name()
-    let name = name.as_slice()
-    if !match name {
-        k7_ if (k7_ == b"print" || k7_ == b"puts" || k7_ == b"warn") => true
-        _ => false
-    } { return }
-    let .Some(args) = node.arguments() else { return }
-    let context = "`${std.text.from_utf8_lossy(name)}`"
-    for arg in args.arguments().iter() {
-        if self_.to_s_call(self__cx, arg) is .Some((child, sign)) { self_.register_offense(self__cx, child, sign, context) }
+/// Reports `node` if it is a `to_s_without_args?`.
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, node: prism.Node, context: str, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(call) = node.as_call_node() else { return }
+    let begin = node.location().start()
+    // `- 1.to_s` is a `to_s` of `- 1`.
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
+        let .Some(inner) = operand.as_call_node() else { return }
+        call = inner
     }
+    if call.name().as_slice() != b"to_s" || call.arguments().is_some() || call.block().is_some() { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let advice = "Use `self` instead of"
+    let text: Vec<u8> = []
+    if call.receiver() is .Some(receiver) {
+        advice = "Redundant use of"
+        file.source.buffer_bytes(begin, receiver.location().end(), mut text)
+    } else {
+        text.push_str("self")
+    }
+    let message = "${advice} `Object#to_s` in ${context}."
+    offenses.push(rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).with_severity(.Warning).corrected_by([rn.offense.Edit.replace(begin, call.location().end(), move text)]))
 }

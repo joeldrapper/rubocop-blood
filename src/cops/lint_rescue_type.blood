@@ -4,96 +4,61 @@ pub const COP_NAME: str = "Lint/RescueType"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRescueType), notes: "Verified against 1.92.3: 0 diffs on offenses, -a and -A for the spec corpus (73 offenses, 73 files corrected) and the 10 corpus variants (0 offenses); spaced signed numerics (`- 1`, `+ 1.5`, `- 1r`, `- 1i`) at 2.7, 3.3/3.4 parser_whitequark and 3.4 parser_prism; edge files at Ruby 2.7 and 3.4 incl. CRLF, ISO-8859-1, Shift_JIS and UTF-8, and `# encoding: binary`/ascii-8bit sources whose message quotes raw non-UTF-8 bytes (a binary `format`ted message, 7-bit flagged), byte for byte in the default and json formatters with -a/-A, including upstream's crashes (progress raises `invalid byte sequence in UTF-8` on such a message, json `source sequence is illegal/malformed utf-8` on such a correction: exit 2); no options" }
 
-@derive(Copy)
-pub struct RescueType {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRescueType(Box.new(Configured { whitequark: config.parser_engine() != "parser_prism" })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// Parser (not parser_prism) folds a spaced sign into a numeric literal.
+pub struct Configured {
     whitequark: bool
 }
 
-pub fn RescueType.name(self_: RescueType) -> str from {} { COP_NAME }
-
-pub fn RescueType.configure(self_: RescueType, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRescueTypeCfg(Box.new(Cfg { whitequark: config.parser_engine() != "parser_prism" })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        if nodes.node(id).as_rescue_node() is .Some(clause) && cop.offense(file, clause) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn RescueType.native_autocorrect(self_: RescueType) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { whitequark: self_.whitequark, offenses: [] }, WalkerCx { src: file.source })
-    for (_, node) in file.nodes().of(prism.Kind.RescueNode) { w.on_resbody(w_cx, rs.opt.unwrap(node.as_rescue_node())) }
-    w.offenses
+priv fn Configured.offense(cop: Configured, file: rn.cops.FileContext, clause: prism.RescueNode) -> Option<rn.offense.Offense> {
+    let exceptions = clause.exceptions()
+    let invalid: Vec<rn.source.Quote> = []
+    let names = ""
+    // `correction`: the valid exceptions, after a space unless none remain.
+    let valid: Vec<u8> = []
+    for i in 0..exceptions.len() {
+        let exception = exceptions.at(i)
+        let (begin, end) = (exception.location().start(), exception.location().end())
+        if cop.is_invalid(exception) {
+            let quote = file.source.quote(begin, end)
+            if !invalid.is_empty() { names.push(", ") }
+            names.push(quote.text)
+            invalid.push(move quote)
+        } else {
+            valid.push_str(if valid.is_empty() { " " } else { ", " })
+            file.source.buffer_bytes(begin, end, mut valid)
+        }
+    }
+    if invalid.is_empty() { return .None }
+    let keyword = clause.keyword_loc()
+    let end = exceptions.last()?.location().end()
+    let message = "Rescuing from `${names}` will raise a `TypeError` instead of catching the actual exception."
+    // `join` of binary sources stays binary, and `format` flags it 7-bit.
+    let state = rn.source.Quote.state_of(invalid, rn.rstring.State.FORMATTED_BINARY)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, keyword.start(), end).with_severity(.Warning).with_message_state(state).corrected_by([rn.offense.Edit.replace(keyword.end(), end, move valid)]))
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    whitequark: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Whether the exception's Parser type is in `INVALID_TYPES`. Under
-/// Parser, `- 1`/`+ 1.5` (a Prism unary CallNode) is one numeric literal
-/// spanning the sign, so it is invalid too.
-pub fn invalid_type(node: prism.Node, whitequark: bool) -> bool {
-    if whitequark && (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c).is_some(), .None => false }) { return true }
-    match node {
-        k0_ if (k0_.kind() == prism.Kind.ArrayNode || k0_.kind() == prism.Kind.ImaginaryNode || k0_.kind() == prism.Kind.InterpolatedStringNode || k0_.kind() == prism.Kind.FalseNode || k0_.kind() == prism.Kind.FloatNode || k0_.kind() == prism.Kind.HashNode || k0_.kind() == prism.Kind.NilNode || k0_.kind() == prism.Kind.IntegerNode || k0_.kind() == prism.Kind.SourceLineNode || k0_.kind() == prism.Kind.RationalNode || k0_.kind() == prism.Kind.StringNode || k0_.kind() == prism.Kind.SourceFileNode || k0_.kind() == prism.Kind.SymbolNode || k0_.kind() == prism.Kind.TrueNode) => true
+/// `INVALID_TYPES`, of which parser_whitequark's `- 1` is one.
+priv fn Configured.is_invalid(cop: Configured, exception: prism.Node) -> bool {
+    match exception.kind() {
+        .ArrayNode | .HashNode | .StringNode | .InterpolatedStringNode | .SourceFileNode | .SymbolNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => true
+        .NilNode | .TrueNode | .FalseNode => true
+        .CallNode => cop.whitequark && exception.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
         _ => false
     }
-}
-
-pub fn Walker.source(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> rn.source.Quote {
-    let loc = node.location()
-    self__cx.src.quote(loc.start(), loc.end())
-}
-
-pub fn Walker.on_resbody(mut self_: Walker, self__cx: WalkerCx, node: prism.RescueNode) {
-    let exceptions: Vec<prism.Node> = ({
-        let o2_: Vec<prism.Node> = []
-        for x1_ in node.exceptions().iter() { o2_.push(x1_) }
-        o2_
-    })
-    let .Some(last) = rs.seq.last(exceptions) else { return }
-    let (invalid, valid): (Vec<prism.Node>, Vec<prism.Node>) = rs.seq.partition(exceptions, { e => invalid_type(e, self_.whitequark) })
-    if invalid.is_empty() { return }
-    let quotes: Vec<rn.source.Quote> = ({
-        let o6_: Vec<rn.source.Quote> = []
-        for n in invalid {
-            let x5_ = self_.source(self__cx, n)
-            o6_.push(x5_)
-        }
-        o6_
-    })
-    let joined = ""
-    for i in 0..quotes.len() {
-        if i > 0 { joined.push(", ") }
-        joined.push(quotes[i].text)
-    }
-    let message = "Rescuing from `${joined}` will raise a `TypeError` instead of catching the actual exception."
-    // `join` of binary sources stays binary; `format` flags it 7-bit.
-    let message_state = rn.source.Quote.state_of(quotes, rn.rstring.State.FORMATTED_BINARY)
-    let keyword = node.keyword_loc()
-    let list_end = last.location().end()
-    // `correction`: the valid exceptions' sources joined by `, `, with a
-    // leading space unless none remain, copied from Parser's buffer.
-    let replacement: Vec<u8> = Vec.new()
-    let i9_: u64 = 0
-    for x10_ in valid {
-        let (i, n) = (i9_, x10_)
-        i9_ += 1
-        if i == 0 { rs.bytes.extend(mut replacement, b" ") } else { rs.bytes.extend(mut replacement, b", ") }
-        let loc = n.location()
-        self__cx.src.buffer_bytes(loc.start(), loc.end(), mut replacement)
-    }
-    let edit = rn.offense.Edit { begin: keyword.end(), end: list_end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, keyword.start(), list_end, .Some([edit])).with_message_state(message_state))
 }
