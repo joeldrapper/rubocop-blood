@@ -4,313 +4,237 @@ pub const COP_NAME: str = "Style/MapCompactWithConditionalBlock"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleMapCompactWithConditionalBlock), status: rn.cops.Status.Verified, notes: "verified 0 diffs: spec corpus, 5 default repos, enabled + TargetRubyVersion 3.4 variants, -a/-A acdiff (spec, rails/mastodon/sinatra, edge files: CRLF/BOM, multibyte, tabs, heredoc, comments, `&.`, it/numbered blocks, `next()` guards via `NextNode#arguments` begin-unwrapping); NoMethodError on `if c; else; next; end` guards reproduced" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct MapCompactWithConditionalBlock {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMapCompactWithConditionalBlock(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn MapCompactWithConditionalBlock.name(self_: MapCompactWithConditionalBlock) -> str from {} { COP_NAME }
-
-pub fn MapCompactWithConditionalBlock.configure(self_: MapCompactWithConditionalBlock, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleMapCompactWithConditionalBlock(Box.new(Configured {})))
-}
-
-pub fn MapCompactWithConditionalBlock.native_autocorrect(self_: MapCompactWithConditionalBlock) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (v, v_cx) = (Checker { seen: Set.new(), ignored: [], offenses: [] }, CheckerCx { file })
-    for (_, node) in file.nodes().calls() { v.on_send(v_cx, node) }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Checker {
-    /// `current_offense_locations`.
-    seen: Set<(u64, u64)>
-    /// Ranges of the ignored send nodes.
-    ignored: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// A Parser `if` child: absent, one node, or something else (a `begin` of
-/// several statements, an `elsif`).
-pub enum Branch {
-    Absent
-    One(prism.Node)
-    Other
-}
-
-pub fn branch(stmts: Option<prism.StatementsNode>) -> Branch {
-    let .Some(s) = stmts else { return Branch.Absent }
-    let body = s.body()
-    match body.len() {
-        0 => Branch.Absent
-        1 => Branch.One(rs.opt.unwrap(body.first()))
-        _ => Branch.Other
-    }
-}
-
-@derive(Copy, Eq)
-pub enum Keyword {
-    If
-    Unless
-    Ternary
-}
-
-/// A Parser `if`: condition, second and third children, keyword.
-pub struct ParserIf {
-    cond: prism.Node
-    child1: Branch
-    child2: Branch
-    keyword: Keyword
-}
-
-pub fn parser_if(node: prism.Node) -> Option<ParserIf> {
-    if node.as_if_node() is .Some(i) {
-        let child2 = match i.subsequent() {
-            .None => Branch.Absent
-            .Some(s) => match s.as_else_node() {
-                .Some(e) => branch(e.statements())
-                .None => Branch.Other
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    // Ranges of the sends corrected so far (`ignore_node`).
+    let ignored: Vec<(u64, u64)> = []
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let .Some(chain) = conditional_chain(call) else { continue }
+        let (send_begin, send_end) = rn.shapes.send_range(call)
+        let method = match chain.block.selection {
+            .Select => "select"
+            .Reject => "reject"
+            .NoMethodError => {
+                let (line, column) = file.source.line_index().line_col(send_begin)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `arguments' for nil" })
+                continue
             }
         }
-        return .Some(ParserIf { cond: i.predicate(), child1: branch(i.statements()), child2, keyword: if i.if_keyword_loc().is_some() { Keyword.If } else { Keyword.Ternary } })
+        if file.enabled_lines(COP_NAME, chain.begin, chain.end) {
+            // The corrector block's `return` leaves `add_offense`.
+            if ignored.any({ range => range.0 <= send_begin && range.1 >= send_end }) { continue }
+            ignored.push((send_begin, send_end))
+        }
+        offenses.push(offense(chain, method, send_begin, file.source))
     }
-    let u = (match node.as_unless_node() { .Some(t0_) => t0_, .None => return .None })
-    .Some(ParserIf { cond: u.predicate(), child1: match u.else_clause() {
-        .None => Branch.Absent
-        .Some(e) => branch(e.statements())
-    }, child2: branch(u.statements()), keyword: Keyword.Unless })
+    move offenses
 }
 
-pub fn lvar_name(b: Branch) -> Option<[u8]> {
-    match b {
-        Branch.One(n) => (match n.as_local_variable_read_node() { .Some(l) => Option.Some(l.name().as_slice()), .None => Option<[u8]>.None })
-        _ => .None
+priv fn offense(chain: Chain, method: str, visited_at: u64, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let argument = chain.block.argument.location()
+    let condition = chain.block.condition.location()
+    let replacement = "${method} { |${source.text(argument.start(), argument.end())}| ${source.text(condition.start(), condition.end())} }"
+    let edit = rn.offense.Edit.replace(chain.begin, chain.end, std.bytes.of_str(replacement))
+    let offense = rn.offense.Offense.new(COP_NAME, "Replace `${chain.current}` with `${method}`.", chain.begin, chain.end).corrected_by([move edit])
+    // A `ClobberingError` merging the correction (an inner `filter_map` in an
+    // outer one's block) is reported at the visited send.
+    offense.visited_at = .Some(visited_at)
+    move offense
+}
+
+/// What a `select` or `reject` can replace.
+struct Chain {
+    begin: u64
+    end: u64
+    /// How the message shows it.
+    current: str
+    block: ConditionalBlock
+}
+
+/// `map { .. }.compact` or `filter_map { .. }` with a conditional block that
+/// gives its argument.
+priv fn conditional_chain(call: prism.CallNode) -> Option<Chain> {
+    let method = call.name().as_slice()
+    if method != b"compact" && method != b"filter_map" { return .None }
+    let inner = conditional_receiver(call)
+    let chain = if method == b"compact" {
+        let map = inner?
+        if rn.shapes.has_parser_args(call) { return .None }
+        let selector = map.message_loc()?
+        Chain { begin: selector.start(), end: rn.shapes.send_range(call).1, current: "${std.text.from_utf8_lossy(selector.as_slice())} { ... }.compact", block: conditional_block(map)? }
+    } else {
+        // RuboCop looks at the receiver's block first, and gives up on it.
+        if inner.is_some() { return .None }
+        let block = conditional_block(call)?
+        Chain { begin: call.message_loc()?.start(), end: call.block()?.location().end(), current: "filter_map { ... }", block }
     }
+    if chain.block.argument.name().as_slice() == chain.block.returned { .Some(move chain) } else { .None }
 }
 
-/// `next` (any arguments): whether `NextNode#arguments` is non-empty.
-/// rubocop-ast's `WrappedArguments#arguments` returns the children of a
-/// leading Parser `begin` (a parenthesized first argument), so `next()` and
-/// `next (), 1` have none.
-pub fn next_args(b: Branch) -> Option<bool> {
-    let Branch.One(n) = b else { return .None }
-    let args = (match n.as_next_node() { .Some(t1_) => t1_, .None => return .None }).arguments()
-    let .Some(first) = (match args { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) else { return .Some(false) }
-    .Some(match first.as_parentheses_node() {
-        .Some(p) => (match p.body() { .Some(body) => match body.as_statements_node() {
-            .Some(st) => !st.body().is_empty()
-            .None => true
-        }, .None => false })
-        .None => true
-    })
+priv fn conditional_receiver(call: prism.CallNode) -> Option<prism.CallNode> {
+    let receiver = call.receiver()?.as_call_node()?
+    if conditional_block(receiver).is_some() { .Some(receiver) } else { .None }
 }
 
-pub fn is_next(b: Branch) -> bool { next_args(b).is_some() }
-
-pub fn is_absent(b: Branch) -> bool {
-    match b {
-        Branch.Absent => true
-        _ => false
-    }
+@derive(Copy)
+struct ConditionalBlock {
+    argument: prism.RequiredParameterNode
+    condition: prism.Node
+    /// The variable the block gives for some elements, and `nil` for the rest.
+    returned: [u8]
+    selection: Selection
 }
 
-pub fn is_nil_lit(b: Branch) -> bool {
-    match b {
-        Branch.One(n) if (n.as_nil_node().is_some()) => true
-        _ => false
-    }
-}
-
-/// `(next $(lvar _))`.
-pub fn next_lvar(b: Branch) -> Option<[u8]> {
-    let Branch.One(n) = b else { return .None }
-    let args = (match (match n.as_next_node() { .Some(t3_) => t3_, .None => return .None }).arguments() { .Some(t2_) => t2_, .None => return .None }).arguments()
-    if args.len() != 1 { return .None }
-    (match (match args.first() { .Some(t4_) => t4_, .None => return .None }).as_local_variable_read_node() { .Some(l) => Option.Some(l.name().as_slice()), .None => Option<[u8]>.None })
-}
-
-/// What `truthy_branch?` makes of a match.
+/// Which elements a block keeps: `truthy_branch?`.
 @derive(Copy, Eq)
-pub enum Truthy {
+enum Selection {
     Select
     Reject
     /// `if_branch.arguments` on nil.
     NoMethodError
 }
 
+/// `conditional_block`
+priv fn conditional_block(call: prism.CallNode) -> Option<ConditionalBlock> {
+    let method = call.name().as_slice()
+    if (method != b"map" && method != b"filter_map") || call.arguments().is_some() { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let argument = rn.cops.util.block_parameter.only(block)?.as_required_parameter_node()?
+    let statements = block.body()?.as_statements_node()?.body()
+
+    if statements.len() == 1 && conditional(statements.at(0)) is .Some(only) {
+        let (returned, selection) = branch_value(only)?
+        return .Some(ConditionalBlock { argument, condition: only.condition, returned, selection })
+    }
+    let (first, last) = two_statements(statements)?
+    let guard = conditional(first)?
+    let (returned, selection) = guarded_value(guard, last)?
+    .Some(ConditionalBlock { argument, condition: guard.condition, returned, selection })
+}
+
+/// The children of a `begin` with two of them, in parentheses or not.
+priv fn two_statements(statements: prism.NodeList) -> Option<(prism.Node, prism.Node)> {
+    let list = if statements.len() == 1 { statements.at(0).as_parentheses_node()?.body()?.as_statements_node()?.body() } else { statements }
+    if list.len() == 2 { .Some((list.at(0), list.at(1))) } else { .None }
+}
+
+/// A Parser `if`, which an `unless` is too, with its branches the other way round.
 @derive(Copy)
-pub struct Match {
-    /// The block argument's range.
-    arg: (u64, u64)
-    arg_name: [u8]
-    /// The condition's range.
-    cond: (u64, u64)
-    ret_name: [u8]
-    truthy: Truthy
+struct Conditional {
+    condition: prism.Node
+    then: Branch
+    otherwise: Branch
+    form: Form
 }
 
-/// The block's single plain Parser `arg`.
-pub fn single_arg(block: prism.BlockNode) -> Option<((u64, u64), [u8])> {
-    let bp = (match (match block.parameters() { .Some(t6_) => t6_, .None => return .None }).as_block_parameters_node() { .Some(t5_) => t5_, .None => return .None })
-    if !bp.locals().is_empty() { return .None }
-    let p = (match bp.parameters() { .Some(t7_) => t7_, .None => return .None })
-    if !p.optionals().is_empty() || !p.posts().is_empty() || !p.keywords().is_empty() || p.keyword_rest().is_some() || p.block().is_some() || (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) || p.requireds().len() != 1 { return .None }
-    let r = (match p.requireds().first() { .Some(t8_) => t8_, .None => return .None })
-    let name = (match r.as_required_parameter_node() { .Some(t9_) => t9_, .None => return .None }).name().as_slice()
-    .Some((range(r), name))
+@derive(Copy, Eq)
+enum Form {
+    If
+    Unless
+    Ternary
 }
 
-pub fn range(n: prism.Node) -> (u64, u64) { (n.location().start(), n.location().end()) }
-
-/// The children of a Parser `begin` block body with exactly two of them.
-pub fn begin_pair(body: prism.Node) -> Option<(prism.Node, prism.Node)> {
-    let stmts = (match body.as_statements_node() { .Some(t10_) => t10_, .None => return .None }).body()
-    let list: Vec<prism.Node> = if stmts.len() == 1 {
-        let paren = (match (match stmts.first() { .Some(t12_) => t12_, .None => return .None }).as_parentheses_node() { .Some(t11_) => t11_, .None => return .None })
-        ({
-            let o14_: Vec<prism.Node> = []
-            for x13_ in (match (match paren.body() { .Some(t16_) => t16_, .None => return .None }).as_statements_node() { .Some(t15_) => t15_, .None => return .None }).body().iter() { o14_.push(x13_) }
-            o14_
-        })
-    } else {
-        ({
-            let o18_: Vec<prism.Node> = []
-            for x17_ in stmts.iter() { o18_.push(x17_) }
-            o18_
-        })
-    }
-    if list.len() != 2 { return .None }
-    let second = (match list.try_pop() { .Some(t22_) => t22_, .None => return .None })
-    let first = (match list.try_pop() { .Some(t21_) => t21_, .None => return .None })
-    .Some((first, second))
+@derive(Copy)
+enum Branch {
+    Absent
+    One(prism.Node)
+    /// A `begin` of several statements, or an `elsif`.
+    Other
 }
 
-/// `conditional_block` on a call with a literal block.
-pub fn conditional_block(call: prism.CallNode) -> Option<Match> {
-    if !match (call.name().as_slice()) {
-        k23_ if (k23_ == b"map" || k23_ == b"filter_map") => true
-        _ => false
-    } || call.arguments().is_some() { return .None }
-    let block = (match (match call.block() { .Some(t25_) => t25_, .None => return .None }).as_block_node() { .Some(t24_) => t24_, .None => return .None })
-    let (arg, arg_name) = (match single_arg(block) { .Some(t26_) => t26_, .None => return .None })
-    let body = (match block.body() { .Some(t27_) => t27_, .None => return .None })
-    let stmts = (match body.as_statements_node() { .Some(t28_) => t28_, .None => return .None })
-    let only = if stmts.body().len() == 1 { stmts.body().first() } else { Option<prism.Node>.None }
-    if only is .Some(n) && parser_if(n) is .Some(i) {
-        if lvar_name(i.child1) is .Some(r) && conditional_block_next_or_absent(i.child2) {
-            return .Some(conditional_block_done(arg, arg_name, i.cond, r, Truthy.Select))
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    if node.as_if_node() is .Some(node) {
+        let otherwise = match node.subsequent() {
+            .None => Branch.Absent
+            .Some(next) => if next.as_else_node() is .Some(clause) { branch(clause.statements()) } else { Branch.Other }
         }
-        if conditional_block_next_or_absent(i.child1) && lvar_name(i.child2) is .Some(r) {
-            return .Some(conditional_block_done(arg, arg_name, i.cond, r, Truthy.Reject))
-        }
-        if next_lvar(i.child1) is .Some(r) && conditional_block_next_nil_absent(i.child2) {
-            return .Some(conditional_block_done(arg, arg_name, i.cond, r, Truthy.Select))
-        }
-        if conditional_block_next_nil_absent(i.child1) && next_lvar(i.child2) is .Some(r) {
-            return .Some(conditional_block_done(arg, arg_name, i.cond, r, Truthy.Reject))
-        }
-        return .None
+        let form = if node.if_keyword_loc().is_some() { Form.If } else { Form.Ternary }
+        return .Some(Conditional { condition: node.predicate(), then: branch(node.statements()), otherwise, form })
     }
-    let (first, second) = (match begin_pair(body) { .Some(t29_) => t29_, .None => return .None })
-    let i = (match parser_if(first) { .Some(t30_) => t30_, .None => return .None })
-    // Shape 5.
-    if second.as_local_variable_read_node() is .Some(lv) {
-        let guard = (is_next(i.child1) && is_absent(i.child2)) || (is_absent(i.child1) && is_next(i.child2))
-        if !guard { return .None }
-        // `truthy_branch_for_guard?`: `if_node.if?` reads the `if_branch`
-        // (Parser's second child), otherwise the `if_branch` of an `unless`
-        // (Parser's third child) or a ternary (its second).
-        let if_kw = i.keyword == Keyword.If
-        let if_branch = match i.keyword {
-            Keyword.Unless => i.child2
-            _ => i.child1
-        }
-        let truthy = match next_args(if_branch) {
-            .None => Truthy.NoMethodError
-            .Some(has) if has == if_kw => Truthy.Select
-            .Some(_) => Truthy.Reject
-        }
-        return .Some(conditional_block_done(arg, arg_name, i.cond, lv.name().as_slice(), truthy))
+    let node = node.as_unless_node()?
+    let then = match node.else_clause() {
+        .None => Branch.Absent
+        .Some(clause) => branch(clause.statements())
     }
-    // Shape 6.
-    (match second.as_nil_node() { .Some(t31_) => t31_, .None => return .None })
-    if is_absent(i.child2) && next_lvar(i.child1) is .Some(r) {
-        return .Some(conditional_block_done(arg, arg_name, i.cond, r, Truthy.Select))
+    .Some(Conditional { condition: node.predicate(), then, otherwise: branch(node.statements()), form: .Unless })
+}
+
+priv fn branch(statements: Option<prism.StatementsNode>) -> Branch {
+    let .Some(statements) = statements else { return .Absent }
+    match statements.body().len() {
+        0 => .Absent
+        1 => .One(statements.body().at(0))
+        _ => .Other
     }
-    if is_absent(i.child1) && next_lvar(i.child2) is .Some(r) {
-        return .Some(conditional_block_done(arg, arg_name, i.cond, r, Truthy.Reject))
-    }
+}
+
+/// The variable that a block of one conditional gives, and for which elements.
+priv fn branch_value(node: Conditional) -> Option<([u8], Selection)> {
+    if value_or_nothing(node.then, node.otherwise) is .Some(name) { return .Some((name, .Select)) }
+    if value_or_nothing(node.otherwise, node.then) is .Some(name) { return .Some((name, .Reject)) }
     .None
 }
 
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { rn.cops.Report } {
-    let name = node.name().as_slice()
-    if !match name {
-        k32_ if (k32_ == b"compact" || k32_ == b"filter_map") => true
-        _ => false
-    } { return }
-    let .Some(sel) = node.message_loc() else { return }
-    let receiver_call = (match (match node.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) { .Some(x33_) if (match x33_ { c => (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) }) => Option.Some(x33_), _ => Option<prism.CallNode>.None })
-    let (m, begin, end, current) = if receiver_call is .Some(rc) && conditional_block(rc) is .Some(m) {
-        if name != b"compact" || rn.shapes.has_parser_args(node) { return }
-        let begin = (match rc.message_loc() { .Some(l) => l.start(), .None => 0 })
-        let end = rn.shapes.send_range(node).1
-        let current = "${std.text.from_utf8_lossy(rc.name().as_slice())} { ... }.compact"
-        (m, begin, end, current)
-    } else if conditional_block(node) is .Some(m) {
-        if name != b"filter_map" { return }
-        let end = (match node.block() { .Some(b) => b.location().end(), .None => 0 })
-        (m, sel.start(), end, "filter_map { ... }")
-    } else { return }
-    if m.arg_name != m.ret_name { return }
-    let method = match m.truthy {
-        Truthy.Select => "select"
-        Truthy.Reject => "reject"
-        Truthy.NoMethodError => {
-            let (line, column) = self__cx.file.source.line_index().line_col(node.location().start())
-            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `arguments' for nil" })
-            return
-        }
-    }
-    if !self_.seen.insert((begin, end)) { return }
-    let src = self__cx.file.source
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) {
-        let (nb, ne) = rn.shapes.send_range(node)
-        if self_.ignored.any({ p36_ =>
-            let (b, e) = p36_
-            b <= nb && e >= ne
-        }) {
-            // The corrector block's `return` leaves `add_offense`.
-            return
-        }
-        self_.ignored.push((nb, ne))
-    }
-    let (ab, ae) = m.arg
-    let (cb, ce) = m.cond
-    let replacement = "${method} { |${src.text(ab, ae)}| ${src.text(cb, ce)} }"
-    let message = "Replace `${current}` with `${method}`."
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })]))
-    // A `ClobberingError` merging the correction (an inner `filter_map`
-    // in an outer one's block) is reported at the visited send.
-    o.visited_at = Option.Some(node.location().start())
-    self_.offenses.push(move o)
+/// The variable read in `kept`, or passed to its `next`, if `dropped` gives none.
+priv fn value_or_nothing(kept: Branch, dropped: Branch) -> Option<[u8]> {
+    let .One(node) = kept else { return .None }
+    let skips = dropped is .Absent || next_node(dropped).is_some()
+    if node.as_local_variable_read_node() is .Some(local) { return if skips { .Some(local.name().as_slice()) } else { .None } }
+    let name = next_local(kept)?
+    if skips || (dropped is .One(other) && other.kind() == .NilNode) { .Some(name) } else { .None }
 }
 
-pub fn conditional_block_done(arg: (u64, u64), arg_name: [u8], cond: prism.Node, ret_name: [u8], truthy: Truthy) -> Match { Match { arg, arg_name, cond: range(cond), ret_name, truthy } }
+/// The variable that a block of a guard and a last statement gives.
+priv fn guarded_value(guard: Conditional, last: prism.Node) -> Option<([u8], Selection)> {
+    if last.as_local_variable_read_node() is .Some(local) {
+        let skips = (next_node(guard.then).is_some() && guard.otherwise is .Absent) || (guard.then is .Absent && next_node(guard.otherwise).is_some())
+        if !skips { return .None }
+        return .Some((local.name().as_slice(), guard_selection(guard)))
+    }
+    if last.kind() != .NilNode { return .None }
+    if guard.otherwise is .Absent && next_local(guard.then) is .Some(name) { return .Some((name, .Select)) }
+    if guard.then is .Absent && next_local(guard.otherwise) is .Some(name) { return .Some((name, .Reject)) }
+    .None
+}
 
-pub fn conditional_block_next_or_absent(b: Branch) -> bool { is_next(b) || is_absent(b) }
+/// `truthy_branch_for_guard?` reads the `if_branch`, which is the body of an
+/// `unless` too, and takes a `next` with arguments in an `if` for the kept branch.
+priv fn guard_selection(guard: Conditional) -> Selection {
+    let body = if guard.form == .Unless { guard.otherwise } else { guard.then }
+    let .Some(next) = next_node(body) else { return .NoMethodError }
+    if has_arguments(next) == (guard.form == .If) { .Select } else { .Reject }
+}
 
-pub fn conditional_block_next_nil_absent(b: Branch) -> bool { is_next(b) || is_nil_lit(b) || is_absent(b) }
+priv fn next_node(branch: Branch) -> Option<prism.NextNode> {
+    let .One(node) = branch else { return .None }
+    node.as_next_node()
+}
+
+/// `(next $(lvar _))`
+priv fn next_local(branch: Branch) -> Option<[u8]> {
+    let arguments = next_node(branch)?.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    .Some(arguments.at(0).as_local_variable_read_node()?.name().as_slice())
+}
+
+/// Whether `NextNode#arguments` is not empty. rubocop-ast gives the children of a
+/// `begin` that comes first, so `next()` and `next (), 1` have none.
+priv fn has_arguments(node: prism.NextNode) -> bool {
+    let .Some(arguments) = node.arguments() else { return false }
+    let .Some(first) = arguments.arguments().first() else { return false }
+    let .Some(parentheses) = first.as_parentheses_node() else { return true }
+    let .Some(body) = parentheses.body() else { return false }
+    match body.as_statements_node() {
+        .Some(statements) => !statements.body().is_empty()
+        .None => true
+    }
+}
