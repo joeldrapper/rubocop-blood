@@ -2,982 +2,372 @@ namespace rn.cops.layout_indentation_width
 
 pub const COP_NAME: str = "Layout/IndentationWidth"
 
-@derive(Copy, Eq)
-pub enum AlignWith {
-    StartOfLine
-    RelativeToReceiver
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutIndentationWidth), status: rn.cops.Status.Verified, notes: "0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style = options.str("EnforcedStyleAlignWith") ?? ""
+    if style != "start_of_line" && style != "relative_to_receiver" { return .Err("unsupported EnforcedStyleAlignWith $style") }
+    let width = rn.cops.mixins.alignment.configured_indentation_width(options, config)?
+    // Upstream divides by it for its message about tabs.
+    if width == 0 { return .Err("indentation width 0") }
+    .Ok(.LayoutIndentationWidth(Box.new(Configured {
+        aligns_with_receiver: style == "relative_to_receiver",
+        width,
+        patterns: rn.cops.util.allowed_patterns(options)?,
+        blanks: rn.cops.mixins.alignment.blanks_with_tabs(config)?,
+        indents_internal_methods: rn.cops.mixins.alignment.other_cop_has(config, "Layout/IndentationConsistency", "EnforcedStyle", "indented_internal_methods"),
+        outdents_modifiers: rn.cops.mixins.alignment.other_cop_has(config, "Layout/AccessModifierIndentation", "EnforcedStyle", "outdent"),
+        aligns_end_with_variable: rn.cops.layout_else_alignment.aligns_with_variable(config)?,
+        aligns_end_with_def: rn.cops.mixins.alignment.other_cop_has(config, "Layout/DefEndAlignment", "EnforcedStyleAlignWith", "def"),
+    })))
 }
 
-pub struct Config {
-    align_with: AlignWith
-    width: i64
-    patterns: Vec<rn.config.value.Regexp>
-    using_tabs: bool
-    /// `Layout/IndentationConsistency: EnforcedStyle: indented_internal_methods`.
-    indented_internal_methods: bool
-    /// `Layout/AccessModifierIndentation: EnforcedStyle: outdent`.
-    outdent_access_modifiers: bool
-    /// `Layout/EndAlignment: EnforcedStyleAlignWith` is not `keyword`.
-    end_align_variable: bool
-    /// `Layout/DefEndAlignment: EnforcedStyleAlignWith: def`.
-    def_end_align_def: bool
-    indentation: rn.cops.util.alignment_corrector.Indentation
+pub struct Configured {
+    /// `EnforcedStyleAlignWith: relative_to_receiver`, not `start_of_line`.
+    priv aligns_with_receiver: bool
+    priv width: i64
+    /// `AllowedPatterns`, for the line a body is indented from.
+    priv patterns: Vec<rn.config.value.Regexp>
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
+    /// `Layout/IndentationConsistency` with `indented_internal_methods`.
+    priv indents_internal_methods: bool
+    /// `Layout/AccessModifierIndentation` with `outdent`.
+    priv outdents_modifiers: bool
+    /// `Layout/EndAlignment` with anything but `keyword`.
+    priv aligns_end_with_variable: bool
+    /// `Layout/DefEndAlignment` with `def`.
+    priv aligns_end_with_def: bool
 }
 
-@derive(Copy)
-pub struct IndentationWidth {
-
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    let checker = Checker { cop, file, nodes: file.nodes(), shifter: rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks), corrected: [], offenses: [] }
+    for id in checker.nodes.ids_of_any(CHECKED) { checker.check_node(id, checker.nodes.node(id)) }
+    checker.offenses
 }
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutIndentationWidth), notes: "0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands" }
+priv const CHECKED: [prism.Kind; 18] = [
+    .ClassNode, .ModuleNode, .SingletonClassNode, .DefNode, .BlockNode, .LambdaNode, .BeginNode, .RescueNode, .RescueModifierNode,
+    .ParenthesesNode, .PinnedExpressionNode, .IfNode, .UnlessNode, .WhileNode, .UntilNode, .ForNode, .CaseNode, .CaseMatchNode,
+]
 
-pub fn other_str(config: rn.config.config.Config, cop: str, key: str) -> Option<str> {
-    let v = (match (match config.for_cop(cop) { .Some(t1_) => t1_, .None => return .None }).get(key) { .Some(t0_) => t0_, .None => return .None })
-    if v.is_nil() || v.as_bool() == Option.Some(false) { return .None }
-    .Some(v.to_s())
-}
-
-pub fn IndentationWidth.name(self_: IndentationWidth) -> str from {} { COP_NAME }
-
-pub fn IndentationWidth.native_autocorrect(self_: IndentationWidth) -> bool { true }
-
-pub fn IndentationWidth.configure(self_: IndentationWidth, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    let align_with = match (match cop_config.get("EnforcedStyleAlignWith") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None }) {
-        .Some("start_of_line") => AlignWith.StartOfLine
-        .Some("relative_to_receiver") => AlignWith.RelativeToReceiver
-        other => return .Err("unsupported EnforcedStyleAlignWith ${rs.debug_opt(other)}")
-    }
-    // `Alignment#configured_indentation_width`.
-    let own = cop_config.get("IndentationWidth")
-    let width_value = if (match own { .Some(v) => v.truthy(), .None => false }) { own } else {
-        let other = (match config.for_cop(COP_NAME) { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })
-        if (match other { .Some(v) => v.truthy(), .None => false }) { other } else { Option<view rn.config.value.Value>.None }
-    }
-    let width = match width_value {
-        .None => 2
-        .Some(rn.config.value.Value.Int(i)) => i
-        .Some(v) => return .Err("unsupported indentation width ${v.to_s()}")
-    }
-    if width == 0 {
-        // Upstream divides by it for tab messages.
-        return .Err("indentation width 0")
-    }
-    let indentation = (match rn.cops.layout_indentation_consistency.indentation(config) { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) })
-    .Ok(rn.cops.ConfiguredCop.LayoutIndentationWidth(Box.new(Config { align_with, width, patterns: (match rn.cops.util.allowed_patterns(cop_config) { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) }), using_tabs: other_str(config, "Layout/IndentationStyle", "EnforcedStyle") == Option.Some("tabs"), indented_internal_methods: other_str(config, "Layout/IndentationConsistency", "EnforcedStyle") == Option.Some("indented_internal_methods"), outdent_access_modifiers: other_str(config, "Layout/AccessModifierIndentation", "EnforcedStyle") == Option.Some("outdent"), end_align_variable: (match other_str(config, "Layout/EndAlignment", "EnforcedStyleAlignWith") { .Some(s) => s != "keyword", .None => false }), def_end_align_def: other_str(config, "Layout/DefEndAlignment", "EnforcedStyleAlignWith") == Option.Some("def"), indentation })))
-}
-
-pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
-    let src = file.source
-    let bom_line1 = src.raw[..].starts_with(b"\xEF\xBB\xBF")
-    let (v, v_cx) = (Checker { autocorrect: file.autocorrect, strings: rn.cops.util.alignment_corrector.StringRanges.new(src.raw, file.parse), bom_line1, stack: [], heres: [], scopes: [], scope_: true, here: true, ignored: Set.new(), offense_ranges: [], seen: Set.new(), offenses: [] }, CheckerCx { cfg: self_, file })
-    v.visit(v_cx, file.parse.node())
-    v.offenses
-}
-
-pub enum Kind {
-    /// Any single node.
-    Node { paren_children: Option<Vec<Child>>, modifier_send_end: Option<u64> }
-    /// An implicit `begin` of two or more statements.
-    Begin { children: Vec<Child> }
-    /// `rescue`; whether its main body is present.
-    Rescue { has_body: bool }
-    /// `ensure` and its first child (`rescue` or the main body).
-    Ensure { block_body: Option<Box<Body>> }
-}
-
-/// A child of a Parser `begin`: the body it is as a node of its own.
-pub struct Child {
-    body: Body
-    /// `send_type? && bare_access_modifier?`.
-    bare_access_modifier: bool
-    /// `special_modifier?`: a bare `private`/`protected` (source exactly).
-    special_modifier: bool
-}
-
-pub struct Body {
-    kind: Kind
-    begin: u64
-    end: u64
-}
-
-/// `begin_type?` children (implicit or parenthesised).
-pub fn Body.begin_children(self_: Body) -> Option<[Child]> {
-    match self_.kind {
-        Kind.Begin { children } => .Some(children)
-        Kind.Node { paren_children: .Some(c), .. } => .Some(c)
-        _ => .None
-    }
-}
-
-pub fn loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-pub fn range(n: prism.Node) -> (u64, u64) { loc_range(n.location()) }
-
-pub const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
-
-/// `bare_access_modifier_declaration?` (a plain send, no receiver or
-/// arguments) of a node; `macro?` is the caller's `scope`.
-pub fn bare_access_modifier_call(node: prism.Node) -> bool {
-    let .Some(call) = node.as_call_node() else { return false }
-    call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() && rs.seq.contains(ACCESS_MODIFIERS, call.name().as_slice())
-}
-
-pub fn child(src: [u8], node: prism.Node, scope_: bool) -> Child {
-    let body = single(src, node, scope_)
-    let bare = scope_ && bare_access_modifier_call(node)
-    Child { bare_access_modifier: bare, special_modifier: bare && match (src[body.begin..body.end]) {
-        k9_ if (k9_ == b"private" || k9_ == b"protected") => true
-        _ => false
-    }, body }
-}
-
-pub fn single(src: [u8], node: prism.Node, scope_: bool) -> Body {
-    let (begin, end) = range(node)
-    let paren_children = (match node.as_parentheses_node() { .Some(p) => Option<Vec<Child>>.Some(({
-        // The parentheses' children are in the parentheses' own scope,
-        // which is that of the parentheses node.
-        ({
-            let o11_: Vec<Child> = []
-            for n in paren_body(p.body()) {
-                let x10_ = child(src, n, scope_)
-                o11_.push(x10_)
-            }
-            o11_
-        })
-    })), .None => Option<Vec<Child>>.None })
-    // `private do ... end`, in a macro scope: the block's send.
-    let modifier_send_end: Option<u64> = Option<u64>.None
-    if node.as_call_node() is .Some(call) {
-        if scope_ && (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && call.receiver().is_none() && call.arguments().is_none() && rs.seq.contains(ACCESS_MODIFIERS, call.name().as_slice()) {
-            modifier_send_end = .Some((match (match call.closing_loc() { .Some(x12_) => Option.Some(x12_), .None => call.message_loc() }) { .Some(l) => l.end(), .None => end }))
-        }
-    }
-    Body { kind: Kind.Node { paren_children, modifier_send_end }, begin, end }
-}
-
-pub fn paren_body(body: Option<prism.Node>) -> Vec<prism.Node> {
-    match body {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o15_: Vec<prism.Node> = []
-                for x14_ in s.body().iter() { o15_.push(x14_) }
-                o15_
-            })
-            .None => [b]
-        }
-    }
-}
-
-/// The Parser node for a list of statements.
-pub fn stmts_body(src: [u8], stmts: Option<prism.StatementsNode>, scope_: bool) -> Option<Body> {
-    let s = (match stmts { .Some(t16_) => t16_, .None => return .None })
-    let nodes: Vec<prism.Node> = ({
-        let o18_: Vec<prism.Node> = []
-        for x17_ in s.body().iter() { o18_.push(x17_) }
-        o18_
-    })
-    match nodes.len() {
-        0 => .None
-        1 => .Some(single(src, nodes[0], scope_))
-        _ => {
-            let begin = range(nodes[0]).0
-            let end = range(rs.opt.unwrap(rs.seq.last(nodes))).1
-            .Some(Body { kind: Kind.Begin { children: ({
-                let o20_: Vec<Child> = []
-                for n in nodes {
-                    let x19_ = child(src, n, scope_)
-                    o20_.push(x19_)
-                }
-                o20_
-            }) }, begin, end })
-        }
-    }
-}
-
-/// The Parser node for a body field (`StatementsNode`, a `BeginNode`
-/// without `begin` holding `rescue`/`ensure`, or any node).
-pub fn node_body(src: [u8], node: Option<prism.Node>, scope_: bool) -> Option<Body> {
-    let node = (match node { .Some(t21_) => t21_, .None => return .None })
-    if node.as_statements_node() is .Some(s) { return stmts_body(src, Option.Some(s), scope_) }
-    if node.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() { return rescue_ensure(src, b) }
-    .Some(single(src, node, scope_))
-}
-
-/// Parser's `rescue`/`ensure` node for a `BeginNode`'s clauses (`None`
-/// when it has neither: then its statements are the body).
-pub fn rescue_ensure(src: [u8], b: prism.BeginNode) -> Option<Body> {
-    let main = stmts_body(src, b.statements(), false)
-    let rescue = (match b.rescue_clause() { .Some(rc) => Option.Some(({
-        let begin = (match main { .Some(m) => m.begin, .None => rc.keyword_loc().start() })
-        let end = match b.else_clause() {
-            .Some(e) => match (match e.statements() { .Some(x22_) if (match x22_ { s => !s.body().is_empty() }) => Option.Some(x22_), _ => Option<prism.StatementsNode>.None }) {
-                .Some(s) => loc_range(s.location()).1
-                .None => e.else_keyword_loc().end()
-            }
-            .None => {
-                let last = rc
-                while last.subsequent() is .Some(next) { last = next }
-                resbody_end(last)
-            }
-        }
-        Body { kind: Kind.Rescue { has_body: main.is_some() }, begin, end }
-    })), .None => Option<Body>.None })
-    match b.ensure_clause() {
-        .Some(ens) => {
-            let inner = (match rescue { .Some(x23_) => Option.Some(x23_), .None => main })
-            let kw = ens.ensure_keyword_loc()
-            let begin = (match inner { .Some(i) => i.begin, .None => kw.start() })
-            let end = match (match ens.statements() { .Some(x24_) if (match x24_ { s => !s.body().is_empty() }) => Option.Some(x24_), _ => Option<prism.StatementsNode>.None }) {
-                .Some(s) => loc_range(s.location()).1
-                .None => kw.end()
-            }
-            .Some(Body { kind: Kind.Ensure { block_body: (match inner { .Some(x25_) => Option.Some(Box.new(x25_)), .None => Option<Box<Body>>.None }) }, begin, end })
-        }
-        .None => rescue
-    }
-}
-
-/// End of a Parser `resbody`: its body, `then`, variable, exception list
-/// or keyword, whichever comes last.
-pub fn resbody_end(rc: prism.RescueNode) -> u64 {
-    if (match rc.statements() { .Some(x26_) if (match x26_ { s => !s.body().is_empty() }) => Option.Some(x26_), _ => Option<prism.StatementsNode>.None }) is .Some(s) { return loc_range(s.location()).1 }
-    if rc.then_keyword_loc() is .Some(t) { return t.end() }
-    if rc.reference() is .Some(r) { return range(r).1 }
-    if ({
-        let o28_: Option<prism.Node> = .None
-        for x27_ in rc.exceptions().iter() { o28_ = .Some(x27_) }
-        o28_
-    }) is .Some(e) { return range(e).1 }
-    rc.keyword_loc().end()
-}
-
-/// The Parser body of an `else` clause.
-pub fn else_body(src: [u8], e: Option<prism.ElseNode>, scope_: bool) -> Option<Body> {
-    stmts_body(src, (match e { .Some(t29_) => t29_, .None => return .None }).statements(), scope_)
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    cfg: view Config
+priv struct Checker {
+    cop: view Configured
     file: view rn.cops.FileContext
-}
-
-pub struct Checker {
-    autocorrect: bool
-    strings: rn.cops.util.alignment_corrector.StringRanges
-    bom_line1: bool
-    /// Node numbers, outermost first.
-    stack: Vec<u32>
-    heres: Vec<bool>
-    scopes: Vec<bool>
-    scope_: bool
-    here: bool
-    /// `ignore_node`d nodes, by range.
-    ignored: Set<(u64, u64)>
-    /// `@offense_ranges` (autocorrect only).
-    offense_ranges: Vec<(u64, u64)>
-    seen: Set<(u64, u64)>
+    nodes: rn.cops.nodes.NodeIndex
+    shifter: rn.cops.util.alignment_corrector.Shifter
+    /// `@offense_ranges`: with autocorrection, the bodies that are moved.
+    corrected: Vec<(u64, u64)>
     offenses: Vec<rn.offense.Offense>
 }
 
-pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { rn.cops.util.line0(self__cx.file.source, byte) }
-
-/// `RangeHelp#effective_column`.
-pub fn Checker.effective_column(self_: Checker, self__cx: CheckerCx, byte: u64) -> i64 {
-    let c = rn.cops.util.column(self__cx.file.source, byte).to_i64()
-    if self_.bom_line1 && self_.line(self__cx, byte) == 0 { c - 1 } else { c }
-}
-
-/// The text before `byte` on its line (`line_indentation`).
-pub fn Checker.line_indentation(self_: Checker, self__cx: CheckerCx, byte: u64) -> str {
-    self__cx.file.source.text(rn.cops.util.line_start_of(self__cx.file.source, byte), byte)
-}
-
-pub fn Checker.visual_column(self_: Checker, self__cx: CheckerCx, byte: u64) -> i64 {
-    let ind = self_.line_indentation(self__cx, byte)
-    let tabs = ({
-        let o31_: u64 = 0
-        for q32_ in rs.text.chars(ind) {
-            let c = q32_
-            if !(c == '\t') { continue }
-            o31_ += 1
+priv fn Checker.check_node(mut checker: Checker, id: u32, move node: prism.Node) needs { rx.Cache, std.sys.Env } {
+    let source = checker.file.source
+    let start = node.location().start()
+    match node.kind() {
+        .ClassNode => if node.as_class_node() is .Some(class) { checker.check_definition(start, class.body()) }
+        .ModuleNode => if node.as_module_node() is .Some(module_) { checker.check_definition(start, module_.body()) }
+        .SingletonClassNode => if node.as_singleton_class_node() is .Some(class) { checker.check_definition(start, class.body()) }
+        .DefNode => if node.as_def_node() is .Some(definition) { checker.check(checker.definition_base(id), body(definition.body())) }
+        .BlockNode => if node.as_block_node() is .Some(block) { checker.check_block(id, block.closing_loc(), block.body()) }
+        .LambdaNode => if node.as_lambda_node() is .Some(lambda) { checker.check_block(id, lambda.closing_loc(), lambda.body()) }
+        .BeginNode => if node.as_begin_node() is .Some(block) { checker.check_begin(block) }
+        .RescueNode => if node.as_rescue_node() is .Some(clause) { checker.check(start, statements_body(clause.statements())) }
+        .RescueModifierNode => if node.as_rescue_modifier_node() is .Some(modifier) {
+            checker.check(modifier.keyword_loc().start(), .Some(expression_body(modifier.rescue_expression())))
         }
-        o31_
-    }).to_i64()
-    let spaces = ({
-        let o34_: u64 = 0
-        for q35_ in rs.text.chars(ind) {
-            let c = q35_
-            if !(c == ' ') { continue }
-            o34_ += 1
+        .ParenthesesNode => if node.as_parentheses_node() is .Some(group) && group.body() is .Some(content) && rn.cops.util.begins_its_line(source, group.closing_loc().start()) {
+            checker.check(opening_line_start(source, start), .Some(expression_body(first_statement(content))))
         }
-        o34_
-    }).to_i64()
-    tabs * self__cx.cfg.width + spaces
-}
-
-/// `column_offset_between(body.loc, base)`.
-pub fn Checker.column_offset_between(self_: Checker, self__cx: CheckerCx, body: u64, base: u64) -> i64 {
-    if self__cx.cfg.using_tabs && (self_.line_indentation(self__cx, body).contains("\t") || self_.line_indentation(self__cx, base).contains("\t")) {
-        return self_.visual_column(self__cx, body) - self_.visual_column(self__cx, base)
-    }
-    self_.effective_column(self__cx, body) - self_.effective_column(self__cx, base)
-}
-
-pub fn Checker.allowed_line(self_: Checker, self__cx: CheckerCx, base: u64) -> bool needs { rx.Cache } {
-    if self__cx.cfg.patterns.is_empty() { return false }
-    let line = self__cx.file.source.line_text(self_.line(self__cx, base))
-    self__cx.cfg.patterns.any({ p => p.is_match(line) })
-}
-
-pub fn Checker.skip_check(self_: Checker, self__cx: CheckerCx, base: u64, body: Body) -> bool needs { rx.Cache } {
-    if self_.allowed_line(self__cx, base) { return true }
-    if self_.line(self__cx, body.begin) == self_.line(self__cx, base) { return true }
-    // `starts_with_access_modifier?`.
-    if body.begin_children() is .Some(children) && (match rs.seq.first_view(children) { .Some(c) => c.bare_access_modifier, .None => false }) { return true }
-    !rn.cops.util.begins_its_line(self__cx.file.source, body.begin)
-}
-
-pub fn Checker.indentation_to_check(self_: Checker, self__cx: CheckerCx, base: u64, body: Body) -> bool needs { rx.Cache } {
-    if self_.skip_check(self__cx, base, body) { return false }
-    match body.kind {
-        Kind.Rescue { has_body } => has_body
-        Kind.Ensure { block_body } => match block_body {
-            .Some(b) => match b.view().kind {
-                Kind.Rescue { has_body } => has_body
-                _ => true
-            }
-            .None => false
+        // `^(expr)` has a `begin` in it too.
+        .PinnedExpressionNode => if node.as_pinned_expression_node() is .Some(pin) && rn.cops.util.begins_its_line(source, pin.rparen_loc().start()) {
+            checker.check(opening_line_start(source, pin.lparen_loc().start()), .Some(expression_body(pin.expression())))
         }
-        _ => true
+        .IfNode => if node.as_if_node() is .Some(conditional) && conditional.if_keyword_loc() is .Some(keyword) {
+            // A modifier, unlike an `elsif`, has no `end`.
+            if conditional.end_keyword_loc().is_none() && keyword.as_slice() == b"if" { return }
+            checker.check(checker.conditional_base(id, start), statements_body(conditional.statements()))
+            if conditional.subsequent() is .Some(next) { checker.check_else(next.as_else_node()) }
+        }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) && conditional.end_keyword_loc().is_some() {
+            checker.check(checker.conditional_base(id, start), statements_body(conditional.statements()))
+            checker.check_else(conditional.else_clause())
+        }
+        .WhileNode => if node.as_while_node() is .Some(loop_) && !loop_.is_begin_modifier() { checker.check_loop(id, loop_.while_keyword_loc(), loop_.predicate(), loop_.statements()) }
+        .UntilNode => if node.as_until_node() is .Some(loop_) && !loop_.is_begin_modifier() { checker.check_loop(id, loop_.until_keyword_loc(), loop_.predicate(), loop_.statements()) }
+        .ForNode => if node.as_for_node() is .Some(loop_) { checker.check(start, statements_body(loop_.statements())) }
+        .CaseNode => if node.as_case_node() is .Some(case) { checker.check_case(case.conditions(), case.else_clause()) }
+        .CaseMatchNode => if node.as_case_match_node() is .Some(case) { checker.check_case(case.conditions(), case.else_clause()) }
+        _ => {}
     }
 }
 
-pub fn Checker.check_indentation(mut self_: Checker, self__cx: CheckerCx, base: Option<u64>, move body: Option<Body>, iim: bool) needs { rx.Cache } {
-    let (.Some(base), .Some(body)) = (base, body) else {
-        // A missing base only comes with a missing body upstream.
+/// `opening_line_start`.
+priv fn opening_line_start(source: rn.source.SourceFile, at: u64) -> u64 { rn.cops.util.line_start_of(source, at) + rn.cops.mixins.alignment.line_indentation(source, at) }
+
+/// A body as the Parser node it is.
+@derive(Copy)
+priv struct Body {
+    /// Where it starts, and the end of what is moved: only the first of several
+    /// statements.
+    begin: u64
+    end: u64
+    /// The first child of a `begin`.
+    leader: Option<prism.Node>
+}
+
+/// The body of a definition or block. Nothing when there is none, or one with a
+/// `rescue` or `ensure` but nothing before that.
+priv fn body(move node: Option<prism.Node>) -> Option<Body> {
+    let content = node?
+    if content.as_statements_node() is .Some(statements) { return statements_body(.Some(statements)) }
+    if content.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() { return rescued_body(block) }
+    .Some(expression_body(content))
+}
+
+priv fn statements_body(move statements: Option<prism.StatementsNode>) -> Option<Body> {
+    let list = statements?.body()
+    let first = list.first()?
+    let body = expression_body(first)
+    if list.len() > 1 { body.leader = .Some(first) }
+    .Some(body)
+}
+
+priv fn expression_body(move node: prism.Node) -> Body {
+    let leader: Option<prism.Node> = if node.as_parentheses_node() is .Some(group) && group.body() is .Some(content) { .Some(first_statement(content)) } else { .None }
+    Body { begin: node.location().start(), end: node.location().end(), leader }
+}
+
+priv fn first_statement(move content: prism.Node) -> prism.Node { if content.as_statements_node() is .Some(statements) && statements.body().first() is .Some(first) { first } else { content } }
+
+/// The `rescue` or `ensure` of a body, unless it has no code before it.
+priv fn rescued_body(move block: prism.BeginNode) -> Option<Body> {
+    let begin = block.statements()?.body().first()?.location().start()
+    let end = if block.ensure_clause() is .Some(clause) {
+        statements_end(clause.statements()) ?? clause.ensure_keyword_loc().end()
+    } else if block.else_clause() is .Some(clause) {
+        statements_end(clause.statements()) ?? clause.else_keyword_loc().end()
+    } else {
+        last_rescue_end(block.rescue_clause()?)
+    }
+    .Some(Body { begin, end, leader: .None })
+}
+
+priv fn statements_end(move statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.body().last()?.location().end()) }
+
+priv fn last_rescue_end(move clause: prism.RescueNode) -> u64 {
+    while clause.subsequent() is .Some(next) { clause = next }
+    if statements_end(clause.statements()) is .Some(end) { return end }
+    if clause.then_keyword_loc() is .Some(then_) { return then_.end() }
+    if clause.reference() is .Some(variable) { return variable.location().end() }
+    if clause.exceptions().last() is .Some(exception) { return exception.location().end() }
+    clause.keyword_loc().end()
+}
+
+/// `on_class`.
+priv fn Checker.check_definition(mut checker: Checker, keyword: u64, move content: Option<prism.Node>) needs { rx.Cache, std.sys.Env } {
+    let .Some(node) = content else { return }
+    // The range of a body with a `rescue` begins with the class.
+    let .Some(members) = body(.Some(node)) else { return }
+    if rn.cops.util.line0(checker.file.source, members.begin) != rn.cops.util.line0(checker.file.source, keyword) { checker.check_members(keyword, node) }
+}
+
+/// `on_block`.
+priv fn Checker.check_block(mut checker: Checker, id: u32, move closing: prism.Location, move content: Option<prism.Node>) needs { rx.Cache, std.sys.Env } {
+    let end = closing.start()
+    if !rn.cops.util.begins_its_line(checker.file.source, end) { return }
+    let .Some(node) = content else { return }
+    let base = if checker.cop.aligns_with_receiver { checker.receiver_base(id) ?? end } else { end }
+    checker.check(base, body(.Some(node)))
+    if !checker.cop.indents_internal_methods { return }
+    // `contains_access_modifier?`.
+    let .Some(children) = rn.shapes.parser_begin_children(node) else { return }
+    for child in children { if rn.cops.mixins.macro_scope.is_bare_access_modifier(checker.file, child) { return checker.check_members(end, node) } }
+}
+
+/// `block_body_indentation_base`: the dot or the name of a call that has it on
+/// a line after its receiver.
+priv fn Checker.receiver_base(checker: Checker, block: u32) -> Option<u64> {
+    let call = checker.nodes.parent_node(block)?.as_call_node()?
+    let dot = call.call_operator_loc()?.start()
+    let last_line = rn.cops.util.line0(checker.file.source, call.receiver()?.location().end())
+    if last_line < rn.cops.util.line0(checker.file.source, dot) { return .Some(dot) }
+    let name = call.message_loc()?.start()
+    if last_line < rn.cops.util.line0(checker.file.source, name) { .Some(name) } else { .None }
+}
+
+/// `check_members`.
+priv fn Checker.check_members(mut checker: Checker, base: u64, move node: prism.Node) needs { rx.Cache, std.sys.Env } {
+    let children = rn.shapes.parser_begin_children(node) ?? []
+    // `select_check_member`.
+    if first_modifier(checker.file, node, children) is .Some((begin, end)) {
+        if !checker.cop.outdents_modifiers { checker.check(base, .Some(Body { begin, end, leader: .None })) }
+    } else {
+        checker.check(base, body(.Some(node)))
+    }
+    if !checker.cop.indents_internal_methods {
+        for child in children { if !rn.cops.mixins.macro_scope.is_bare_access_modifier(checker.file, child) { checker.check(base, .Some(expression_body(child))) } }
         return
     }
-    if !self_.indentation_to_check(self__cx, base, body) { return }
-    let indentation = self_.column_offset_between(self__cx, body.begin, base)
-    let delta = self__cx.cfg.width - indentation
-    if delta == 0 { return }
-    self_.offense(self__cx, body, indentation, delta, iim)
-}
-
-pub fn Checker.offense(mut self_: Checker, self__cx: CheckerCx, body: Body, indentation: i64, delta: i64, iim: bool) {
-    // Only the first statement of an implicit `begin` is reported.
-    let (begin, end) = match body.kind {
-        Kind.Begin { children } => (children[0].body.begin, children[0].body.end)
-        _ => (body.begin, body.end)
-    }
-    let correct = !(self_.autocorrect && self_.other_offense_in_same_range(self__cx, begin, end))
-    let name = if iim { " indented_internal_methods" } else { "" }
-    let message = if self__cx.cfg.using_tabs {
-        "Use 1 (not ${floor_div(indentation, self__cx.cfg.width)}) tabs for${name} indentation."
-    } else {
-        "Use ${self__cx.cfg.width} (not ${indentation}) spaces for${name} indentation."
-    }
-    let (ob, oe) = self_.offending_range(self__cx, begin, indentation)
-    if !self_.seen.insert((ob, oe)) { return }
-    let (edits, corrector) = if correct {
-        let edits = rn.cops.util.alignment_corrector.correct(self__cx.file.source.raw, self_.strings, begin, end, delta, true, self__cx.cfg.indentation)
-        let corrector = rn.cops.util.alignment_corrector.corrector(self__cx.file.source.raw, { c => ({
-            rn.cops.util.alignment_corrector.correct_into(mut c, self__cx.file.source.raw, self_.strings, begin, end, delta, true, self__cx.cfg.indentation)
-        }) })
-        (edits, corrector)
-    } else { (Vec.new<rn.offense.Edit>(), Option<rn.corrector.Corrector>.None) }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: ob, end: oe, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
-}
-
-pub fn Checker.other_offense_in_same_range(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> bool {
-    if self_.offense_ranges.any({ p40_ =>
-        let (b, e) = p40_
-        begin >= b && end <= e
-    }) { return true }
-    self_.offense_ranges.push((begin, end))
-    false
-}
-
-pub fn Checker.offending_range(self_: Checker, self__cx: CheckerCx, begin: u64, indentation: i64) -> (u64, u64) {
-    let src = self__cx.file.source
-    let ind = if self__cx.cfg.using_tabs { rn.cops.util.line_start_of(src, begin) } else {
-        let c = src.line_index().char_offset(begin).to_i64() - indentation
-        rn.cops.util.byte_at_char(src, std.num.max(c, 0).to_u64())
-    }
-    if ind <= begin { (ind, begin) } else { (begin, ind) }
-}
-
-pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, send: Option<prism.CallNode>, closing: prism.Location, body: Option<prism.Node>, scope_: bool) needs { rx.Cache } {
-    let end_loc = closing.start()
-    if !rn.cops.util.begins_its_line(self__cx.file.source, end_loc) { return }
-    let base = self_.block_body_indentation_base(self__cx, send, end_loc)
-    let body = node_body(self__cx.file.source.raw, body, scope_)
-    self_.check_indentation(self__cx, Option.Some(base), body.clone(), false)
-    if !self__cx.cfg.indented_internal_methods { return }
-    let .Some(b) = body else { return }
-    if (match b.begin_children() { .Some(c) => ({
-        let o42_ = false
-        for x41_ in c {
-            let c = x41_
-            if (c.bare_access_modifier) {
-                o42_ = true
-                break
-            }
+    let modifier: Option<u64> = .None
+    for child in children {
+        if is_special_modifier(checker.file, child) {
+            modifier = .Some(child.location().start())
+        } else if modifier is .Some(start) {
+            checker.check_styled(start, .Some(expression_body(child)), " indented_internal_methods")
+            modifier = .None
         }
-        o42_
-    }), .None => false }) { self_.check_members(self__cx, end_loc, Option.Some(move b)) }
+    }
 }
 
-pub fn Checker.block_body_indentation_base(self_: Checker, self__cx: CheckerCx, send: Option<prism.CallNode>, end_loc: u64) -> u64 {
-    if self__cx.cfg.align_with != AlignWith.RelativeToReceiver { return end_loc }
-    let .Some(send) = send else { return end_loc }
-    let (.Some(dot), .Some(recv)) = (send.call_operator_loc(), send.receiver()) else { return end_loc }
-    let recv_last = self_.line(self__cx, range(recv).1)
-    if recv_last < self_.line(self__cx, dot.start()) { return dot.start() }
-    if send.message_loc() is .Some(sel) && recv_last < self_.line(self__cx, sel.start()) { return sel.start() }
-    end_loc
+/// The access modifier a body has as its first child, which the `private` of a
+/// lone `private do ... end` is too.
+priv fn first_modifier(file: rn.cops.FileContext, node: prism.Node, children: [prism.Node]) -> Option<(u64, u64)> needs { std.sys.Env } {
+    if !children.is_empty() {
+        let range = children[0].location()
+        return if rn.cops.mixins.macro_scope.is_bare_access_modifier(file, children[0]) { .Some((range.start(), range.end())) } else { .None }
+    }
+    let statements = node.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let only = statements.first()?
+    let call = only.as_call_node()?
+    if call.block()?.kind() != .BlockNode || !rn.shapes.is_bare_access_modifier_declaration(call) || !rn.cops.mixins.macro_scope.in_macro_scope(file, only.index()) { return .None }
+    let end = if call.closing_loc() is .Some(parenthesis) { parenthesis.end() } else { call.message_loc()?.end() }
+    .Some((only.location().start(), end))
 }
 
-pub fn Checker.check_members(mut self_: Checker, self__cx: CheckerCx, base: u64, move body: Option<Body>) needs { rx.Cache } {
-    let first = self_.select_check_member(self__cx, body.clone())
-    self_.check_indentation(self__cx, Option.Some(base), move first, false)
+/// `special_modifier?`: `private` or `protected`, without parentheses.
+priv fn is_special_modifier(file: rn.cops.FileContext, move node: prism.Node) -> bool needs { std.sys.Env } {
+    let source = node.location().as_slice()
+    (source == b"private" || source == b"protected") && rn.cops.mixins.macro_scope.is_bare_access_modifier(file, node)
+}
+
+/// What a `def`'s body is indented from. After a modifier (`on_send`), that is
+/// the first of the calls around it, unless `end`s are aligned with `def`s.
+priv fn Checker.definition_base(checker: Checker, id: u32) -> u64 {
+    let nodes = checker.nodes
+    let at = id
+    if !checker.cop.aligns_end_with_def && has_adjacent_modifier(nodes, id) {
+        while nodes.parent(at) is .Some(parent) {
+            let outer = if nodes.kind(parent) == .ArgumentsNode { nodes.parent(parent) ?? parent } else { parent }
+            if !(nodes.node(outer).as_call_node() is .Some(call)) || call.is_safe_navigation() { break }
+            at = outer
+        }
+    }
+    nodes.node(at).location().start()
+}
+
+/// `adjacent_def_modifier?`: the `def` is all a call without a receiver has.
+priv fn has_adjacent_modifier(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.parent(id) is .Some(arguments) && nodes.kind(arguments) == .ArgumentsNode && arguments + 1 == id && nodes.end(id) == nodes.end(arguments)
+        && nodes.parent_node(arguments) is .Some(node) && node.as_call_node() is .Some(call) && call.receiver().is_none() && !call.is_safe_navigation()
+        && !(call.block() is .Some(block) && block.kind() == .BlockArgumentNode)
+}
+
+/// `on_kwbegin`, `on_ensure` and `on_rescue`.
+priv fn Checker.check_begin(mut checker: Checker, move block: prism.BeginNode) needs { rx.Cache, std.sys.Env } {
+    let is_rescued = block.rescue_clause().is_some() || block.ensure_clause().is_some()
+    if block.begin_keyword_loc().is_some() && block.end_keyword_loc() is .Some(end) && rn.cops.util.begins_its_line(checker.file.source, end.start()) {
+        if is_rescued { checker.check(end.start(), rescued_body(block)) } else if block.statements() is .Some(statements) && statements.body().first() is .Some(first) { checker.check(end.start(), .Some(expression_body(first))) }
+    }
+    if block.ensure_clause() is .Some(clause) { checker.check(clause.ensure_keyword_loc().start(), statements_body(clause.statements())) }
+    if block.rescue_clause().is_some() { checker.check_else(block.else_clause()) }
+}
+
+priv fn Checker.check_else(mut checker: Checker, move clause: Option<prism.ElseNode>) needs { rx.Cache, std.sys.Env } {
+    if clause is .Some(clause) { checker.check(clause.else_keyword_loc().start(), statements_body(clause.statements())) }
+}
+
+/// What the body of a conditional or loop is indented from: the assignment it
+/// is in (`check_assignment`), where `end`s are aligned with that.
+priv fn Checker.conditional_base(checker: Checker, id: u32, start: u64) -> u64 {
+    if !checker.cop.aligns_end_with_variable { return start }
+    let .Some(outer) = rn.cops.mixins.check_assignment.checked_for(checker.nodes, id) else { return start }
+    let assignment = checker.nodes.node(outer).location().start()
+    if rn.cops.util.line0(checker.file.source, start) > rn.cops.util.line0(checker.file.source, assignment) { start } else { assignment }
+}
+
+/// `on_while`, for a `single_line_condition?`.
+priv fn Checker.check_loop(mut checker: Checker, id: u32, move keyword: prism.Location, move condition: prism.Node, move statements: Option<prism.StatementsNode>) needs { rx.Cache, std.sys.Env } {
+    if rn.cops.util.line0(checker.file.source, keyword.start()) != rn.cops.util.line0(checker.file.source, condition.location().start()) { return }
+    checker.check(checker.conditional_base(id, checker.nodes.node(id).location().start()), statements_body(statements))
+}
+
+/// `on_case` and `on_case_match`.
+priv fn Checker.check_case(mut checker: Checker, move branches: prism.NodeList, move otherwise: Option<prism.ElseNode>) needs { rx.Cache, std.sys.Env } {
+    for branch in branches.iter() {
+        let statements = if branch.as_when_node() is .Some(when) { when.statements() } else if branch.as_in_node() is .Some(pattern) { pattern.statements() } else { continue }
+        checker.check(branch.location().start(), statements_body(statements))
+    }
+    // The `else` is indented from the last branch.
+    if branches.last() is .Some(last) && otherwise is .Some(clause) { checker.check(last.location().start(), statements_body(clause.statements())) }
+}
+
+/// `check_indentation`.
+priv fn Checker.check(mut checker: Checker, base: u64, move body: Option<Body>) needs { rx.Cache, std.sys.Env } { checker.check_styled(base, body, "") }
+
+priv fn Checker.check_styled(mut checker: Checker, base: u64, move body: Option<Body>, style: str) needs { rx.Cache, std.sys.Env } {
     let .Some(body) = body else { return }
-    let .Some(children) = (match body.begin_children() { .Some(c) => Option<Vec<Child>>.Some(c.to_vec()), .None => Option<Vec<Child>>.None }) else { return }
-    if self__cx.cfg.indented_internal_methods {
-        let previous: Option<u64> = Option<u64>.None
-        for c in children {
-            if c.special_modifier { previous = Option.Some(c.body.begin) } else if rs.opt.take(mut previous) is .Some(p) {
-                let b = self_.child_body(self__cx, c)
-                self_.check_indentation(self__cx, Option.Some(p), move b, true)
-            }
-        }
-    } else {
-        for c in children {
-            if c.bare_access_modifier { continue }
-            let b = self_.child_body(self__cx, c)
-            self_.check_indentation(self__cx, Option.Some(base), move b, false)
-        }
+    let source = checker.file.source
+    if !rn.cops.util.begins_its_line(source, body.begin) { return }
+    let indentation = checker.column_offset(body.begin, base)
+    if indentation == checker.cop.width || rn.cops.util.line0(source, body.begin) == rn.cops.util.line0(source, base) || checker.is_allowed_line(base) { return }
+    // `starts_with_access_modifier?`.
+    if body.leader is .Some(first) && rn.cops.mixins.macro_scope.is_bare_access_modifier(checker.file, first) { return }
+    checker.register(body, indentation, style)
+}
+
+/// `column_offset_between`, for which a tab is as wide as an indentation.
+priv fn Checker.column_offset(checker: Checker, at: u64, base: u64) -> i64 {
+    let source = checker.file.source
+    if checker.cop.blanks is .TabsOf(_) {
+        let (tabs, spaces) = blanks_before(source, at)
+        let (base_tabs, base_spaces) = blanks_before(source, base)
+        if tabs + base_tabs > 0 { return (tabs - base_tabs) * checker.cop.width + spaces - base_spaces }
     }
+    rn.cops.mixins.alignment.effective_column(source, at) - rn.cops.mixins.alignment.effective_column(source, base)
 }
 
-/// The Parser node of a `begin` child.
-pub fn Checker.child_body(self_: Checker, self__cx: CheckerCx, c: Child) -> Option<Body> { .Some(c.body.clone()) }
-
-pub fn Checker.select_check_member(self_: Checker, self__cx: CheckerCx, move member: Option<Body>) -> Option<Body> {
-    let member = (match member { .Some(t43_) => t43_, .None => return .None })
-    let modifier = match member.kind {
-        _ if member.begin_children().is_some() => (match (match rs.seq.first_view(rs.opt.unwrap(member.begin_children())) { .Some(x44_) if (match x44_ { c => c.bare_access_modifier }) => Option.Some(x44_), _ => Option<view Child>.None }) { .Some(c) => Option.Some(c.body.clone()), .None => Option<Body>.None })
-        Kind.Node { modifier_send_end: .Some(e), .. } => Option.Some(Body { kind: Kind.Node { paren_children: Option<Vec<Child>>.None, modifier_send_end: Option<u64>.None }, begin: member.begin, end: e })
-        _ => Option<Body>.None
+/// The tabs and the spaces on the line before `at`.
+priv fn blanks_before(source: rn.source.SourceFile, at: u64) -> (i64, i64) {
+    let tabs: i64 = 0
+    let spaces: i64 = 0
+    for byte in source.raw[rn.cops.util.line_start_of(source, at)..at] {
+        if byte == '\t' { tabs += 1 }
+        if byte == ' ' { spaces += 1 }
     }
-    let .Some(modifier) = modifier else { return .Some(move member) }
-    if self__cx.cfg.outdent_access_modifiers { return .None }
-    .Some(move modifier)
+    (tabs, spaces)
 }
 
-pub fn Checker.on_if(mut self_: Checker, self__cx: CheckerCx, node: prism.Node, base: u64, scope_: bool) needs { rx.Cache } {
-    if self_.ignored.contains(range(node)) { return }
-    let src = self__cx.file.source.raw
-    if node.as_if_node() is .Some(i) {
-        let .Some(kw) = i.if_keyword_loc() else { return }
-        if kw.as_slice() == b"if" && i.end_keyword_loc().is_none() { return }
-        self_.check_indentation(self__cx, Option.Some(base), stmts_body(src, i.statements(), scope_), false)
-        match i.subsequent() {
-            .None => {}
-            .Some(s) if s.as_if_node().is_some() => {}
-            .Some(s) => {
-                let e = rs.opt.unwrap(s.as_else_node())
-                let kw = e.else_keyword_loc().start()
-                self_.check_indentation(self__cx, Option.Some(kw), else_body(src, Option.Some(e), scope_), false)
-            }
-        }
-    } else if node.as_unless_node() is .Some(u) {
-        if u.end_keyword_loc().is_none() { return }
-        self_.check_indentation(self__cx, Option.Some(base), stmts_body(src, u.statements(), scope_), false)
-        if u.else_clause() is .Some(e) {
-            let kw = e.else_keyword_loc().start()
-            self_.check_indentation(self__cx, Option.Some(kw), else_body(src, Option.Some(e), scope_), false)
-        }
-    }
+priv fn Checker.is_allowed_line(checker: Checker, at: u64) -> bool needs { rx.Cache } {
+    if checker.cop.patterns.is_empty() { return false }
+    let line = checker.file.source.line_text(rn.cops.util.line0(checker.file.source, at))
+    checker.cop.patterns.any({ pattern => pattern.is_match(line) })
 }
 
-pub fn Checker.on_while(mut self_: Checker, self__cx: CheckerCx, node: prism.Node, base: u64) needs { rx.Cache } {
-    if self_.ignored.contains(range(node)) { return }
-    let (kw, pred, stmts) = if node.as_while_node() is .Some(w) { (w.while_keyword_loc(), w.predicate(), w.statements()) } else if node.as_until_node() is .Some(w) { (w.until_keyword_loc(), w.predicate(), w.statements()) } else { return }
-    // `single_line_condition?`.
-    if self_.line(self__cx, kw.start()) != self_.line(self__cx, range(pred).0) { return }
-    let body = stmts_body(self__cx.file.source.raw, stmts, false)
-    self_.check_indentation(self__cx, Option.Some(base), move body, false)
+/// `offense`.
+priv fn Checker.register(mut checker: Checker, body: Body, indentation: i64, style: str) {
+    let width = checker.cop.width
+    // Two corrections of the same lines would get in each other's way.
+    let is_corrected = !checker.file.autocorrect || !checker.corrected.any({ range => body.begin >= range.0 && body.end <= range.1 })
+    if checker.file.autocorrect && is_corrected { checker.corrected.push((body.begin, body.end)) }
+    let (begin, end) = offending_range(checker.file.source, body.begin, indentation, checker.cop.blanks)
+    if checker.offenses.any({ offense => offense.begin == begin && offense.end == end }) { return }
+    let message = if checker.cop.blanks is .TabsOf(_) { "Use 1 (not ${floored_quotient(indentation, width)}) tabs for$style indentation." } else { "Use $width (not $indentation) spaces for$style indentation." }
+    let edits = if is_corrected { checker.shifter.shift_node(body.begin, body.end, width - indentation) } else { [] }
+    checker.offenses.push(rn.cops.util.alignment_corrector.corrected(rn.offense.Offense.new(COP_NAME, message, begin, end), checker.file.source.raw, move edits))
 }
 
-/// `CheckAssignment`: `node` assigns (or passes as last argument)
-/// `rhs`.
-pub fn Checker.check_assignment(mut self_: Checker, self__cx: CheckerCx, node_start: u64, rhs: Option<prism.Node>) needs { rx.Cache } {
-    // `first_part_of_call_chain`.
-    let .Some(rhs) = rhs else { return }
-    while rhs.as_call_node() is .Some(c) {
-        match c.receiver() {
-            .Some(r) => { rhs = r }
-            .None => return
-        }
-    }
-    let is_if = rhs.as_if_node().is_some() || rhs.as_unless_node().is_some()
-    let is_while = (match rhs.as_while_node() { .Some(w) => !w.is_begin_modifier(), .None => false }) || (match rhs.as_until_node() { .Some(w) => !w.is_begin_modifier(), .None => false })
-    if !is_if && !is_while { return }
-    let rhs_start = range(rhs).0
-    let variable_alignment = self__cx.cfg.end_align_variable && self_.line(self__cx, rhs_start) <= self_.line(self__cx, node_start)
-    let base = if variable_alignment { node_start } else { rhs_start }
-    if is_if { self_.on_if(self__cx, rhs, base, false) } else { self_.on_while(self__cx, rhs, base) }
-    let _ = self_.ignored.insert(range(rhs))
+/// `offending_range`: the indentation, or what is missing of it.
+priv fn offending_range(source: rn.source.SourceFile, at: u64, indentation: i64, blanks: rn.cops.util.alignment_corrector.Blanks) -> (u64, u64) {
+    if blanks is .TabsOf(_) { return (rn.cops.util.line_start_of(source, at), at) }
+    let from = rn.cops.util.byte_at_char(source, std.num.max(source.line_index().char_offset(at).to_i64() - indentation, 0).to_u64())
+    (std.num.min(from, at), std.num.max(from, at))
 }
 
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { rx.Cache } {
-    // `CheckAssignment#on_send`: the last argument (a block pass is
-    // one).
-    let block_pass = (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
-    if !block_pass {
-        let last = (match call.arguments() { .Some(a) => ({
-            let o46_: Option<prism.Node> = .None
-            for x45_ in a.arguments().iter() { o46_ = .Some(x45_) }
-            o46_
-        }), .None => Option<prism.Node>.None })
-        if last.is_some() {
-            self_.check_assignment(self__cx, range(call.as_node()).0, last)
-        }
-    }
-    // `adjacent_def_modifier?`: (send nil? _ (any_def ...)).
-    if call.receiver().is_some() || call.is_safe_navigation() || block_pass { return }
-    let .Some(args) = call.arguments() else { return }
-    let args: Vec<prism.Node> = ({
-        let o48_: Vec<prism.Node> = []
-        for x47_ in args.arguments().iter() { o48_.push(x47_) }
-        o48_
-    })
-    if args.len() != 1 { return }
-    let .Some(def) = args[0].as_def_node() else { return }
-    let base = if self__cx.cfg.def_end_align_def { range(args[0]).0 } else {
-        self_.leftmost_modifier_start(self__cx, range(call.as_node()).0)
-    }
-    let body = node_body(self__cx.file.source.raw, def.body(), false)
-    self_.check_indentation(self__cx, Option.Some(base), move body, false)
-    let _ = self_.ignored.insert(range(args[0]))
-}
-
-/// `leftmost_modifier_of(node)` for the send at the top of the stack:
-/// the outermost send it is (transitively) an argument of.
-pub fn Checker.leftmost_modifier_start(self_: Checker, self__cx: CheckerCx, start: u64) -> u64 {
-    let start = start
-    let i = rs.num.checked_sub(self_.stack.len(), 1)
-    // stack[i] is the send itself.
-    while i is .Some(k) {
-        let .Some(p) = rs.num.checked_sub(k, 1) else { break }
-        match self_.node_at(self__cx, p).as_call_node() {
-            .Some(c) if !c.is_safe_navigation() => {
-                start = range(self_.node_at(self__cx, p)).0
-                i = Option.Some(p)
-            }
-            _ => break
-        }
-    }
-    start
-}
-
-pub fn Checker.on_kwbegin(mut self_: Checker, self__cx: CheckerCx, b: prism.BeginNode, scope_: bool) needs { rx.Cache } {
-    let .Some(end) = b.end_keyword_loc() else { return }
-    let end = end.start()
-    if !rn.cops.util.begins_its_line(self__cx.file.source, end) { return }
-    let src = self__cx.file.source.raw
-    let first = match rescue_ensure(src, b) {
-        .Some(re) => Option.Some(move re)
-        .None => (match (match b.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => Option.Some(single(src, n, scope_)), .None => Option<Body>.None })
-    }
-    self_.check_indentation(self__cx, Option.Some(end), move first, false)
-}
-
-pub fn Checker.on_rescue_ensure(mut self_: Checker, self__cx: CheckerCx, b: prism.BeginNode) needs { rx.Cache } {
-    let src = self__cx.file.source.raw
-    // Parser: (ensure (rescue ...)): `on_ensure`, then `on_rescue`.
-    if b.ensure_clause() is .Some(ens) {
-        let kw = ens.ensure_keyword_loc().start()
-        let body = stmts_body(src, ens.statements(), false)
-        self_.check_indentation(self__cx, Option.Some(kw), move body, false)
-    }
-    if b.rescue_clause().is_some() && b.else_clause() is .Some(e) {
-        let kw = e.else_keyword_loc().start()
-        let body = else_body(src, Option.Some(e), false)
-        self_.check_indentation(self__cx, Option.Some(kw), move body, false)
-    }
-}
-
-pub fn Checker.self_index(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<u64> {
-    let t = (match rs.num.checked_sub(self_.stack.len(), 1) { .Some(t49_) => t49_, .None => return .None })
-    let n = self_.node_at(self__cx, t)
-    (if (n.kind() == node.kind() && range(n) == range(node)) { Option.Some(t) } else { Option<u64>.None })
-}
-
-/// `in_macro_scope?` at `node`.
-pub fn Checker.here_of(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
-    match self_.self_index(self__cx, node) {
-        .Some(i) => self_.heres[i]
-        .None => self_.scope_
-    }
-}
-
-pub fn Checker.assignment(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache } {
-    if assignment_value(node) is .Some(v) {
-        self_.check_assignment(self__cx, range(node).0, Option.Some(v))
-    }
-}
-
-/// The value of a Parser assignment node (`lvasgn` ... `and_asgn`).
-pub fn assignment_value(node: prism.Node) -> Option<prism.Node> {
-    (match rn.cops.mixins.assignment.Assignment.of(node) { .Some(a) => .Some(a.value), .None => .None })
-}
-
-/// Ruby's `Integer#/` (floor division).
-pub fn floor_div(a: i64, b: i64) -> i64 {
-    let q = a / b
-    if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
-}
-
-/// rubocop-ast's `class_constructor?` for a block's call.
-pub fn class_constructor(node: prism.Node) -> bool {
-    let .Some(call) = node.as_call_node() else { return false }
-    let .Some(recv) = call.receiver() else { return false }
-    let name = if recv.as_constant_read_node() is .Some(c) { c.name().as_slice().to_vec() } else if recv.as_constant_path_node() is .Some(p) {
-        if p.parent().is_some() { return false }
-        match p.name() {
-            .Some(n) => n.as_slice().to_vec()
-            .None => return false
-        }
-    } else { return false }
-    let method = call.name().as_slice()
-    match name {
-        k50_ if (k50_ == b"Class" || k50_ == b"Module" || k50_ == b"Struct") => method == b"new"
-        k51_ if k51_ == b"Data" => method == b"define"
-        _ => false
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-/// The node at `i` of the stack.
-pub fn Checker.node_at(self_: Checker, self__cx: CheckerCx, i: u64) -> prism.Node { self__cx.file.parse.at(self_.stack[i]) }
-
-pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache, std.sys.Env } {
-    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
-    self_.visit_direct(self__cx, node)
-    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
-}
-
-pub fn Checker.visit_direct(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache, std.sys.Env } {
-    match node.kind() {
-        .ProgramNode => self_.visit_program_node(self__cx, rs.opt.unwrap(node.as_program_node()))
-        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
-        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
-        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
-        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
-        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
-        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
-        .RescueNode => self_.visit_rescue_node(self__cx, rs.opt.unwrap(node.as_rescue_node()))
-        .RescueModifierNode => self_.visit_rescue_modifier_node(self__cx, rs.opt.unwrap(node.as_rescue_modifier_node()))
-        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
-        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
-        .ForNode => self_.visit_for_node(self__cx, rs.opt.unwrap(node.as_for_node()))
-        .WhileNode => self_.visit_while_node(self__cx, rs.opt.unwrap(node.as_while_node()))
-        .UntilNode => self_.visit_until_node(self__cx, rs.opt.unwrap(node.as_until_node()))
-        .CaseNode => self_.visit_case_node(self__cx, rs.opt.unwrap(node.as_case_node()))
-        .CaseMatchNode => self_.visit_case_match_node(self__cx, rs.opt.unwrap(node.as_case_match_node()))
-        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        .ElseNode => self_.visit_else_node(self__cx, rs.opt.unwrap(node.as_else_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Checker.visit_below(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache, std.sys.Env } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = self__cx.file.parse.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Checker.visit_branch_node_enter(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache } {
-    self_.here = self_.scope_
-    self_.scopes.push(self_.scope_)
-    self_.heres.push(self_.here)
-    if node.as_statements_node().is_none() { self_.scope_ = false }
-    self_.assignment(self__cx, node)
-    self_.stack.push(node.index())
-}
-
-pub fn Checker.visit_branch_node_leave(mut self_: Checker, self__cx: CheckerCx) {
-    self_.stack.try_pop()
-    self_.heres.try_pop()
-    self_.scope_ = (self_.scopes.try_pop() ?? false)
-}
-
-pub fn Checker.visit_program_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ProgramNode) needs { rx.Cache, std.sys.Env } {
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_class_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ClassNode) needs { rx.Cache, std.sys.Env } {
-    let base = node.class_keyword_loc().start()
-    let body = node_body(self__cx.file.source.raw, node.body(), true)
-    if (match body { .Some(b) => self_.line(self__cx, b.begin) != self_.line(self__cx, base), .None => true }) { self_.check_members(self__cx, base, move body) }
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_module_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ModuleNode) needs { rx.Cache, std.sys.Env } {
-    let base = node.module_keyword_loc().start()
-    let body = node_body(self__cx.file.source.raw, node.body(), true)
-    if (match body { .Some(b) => self_.line(self__cx, b.begin) != self_.line(self__cx, base), .None => true }) { self_.check_members(self__cx, base, move body) }
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_singleton_class_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SingletonClassNode) needs { rx.Cache, std.sys.Env } {
-    let base = node.class_keyword_loc().start()
-    let body = node_body(self__cx.file.source.raw, node.body(), true)
-    if (match body { .Some(b) => self_.line(self__cx, b.begin) != self_.line(self__cx, base), .None => true }) { self_.check_members(self__cx, base, move body) }
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    let block_scope: bool = false
-    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
-        block_scope = here || class_constructor(node.as_node())
-        self_.on_block(self__cx, Option.Some(node), b.closing_loc(), b.body(), block_scope)
-    }
-    self_.on_send(self__cx, node)
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) {
-        self_.scope_ = block_scope
-        self_.visit(self__cx, b)
-    }
-}
-
-pub fn Checker.visit_block_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BlockNode) needs { rx.Cache, std.sys.Env } {
-    // The scope was set by the owner (call or super); keep it for the
-    // body.
-    let n = self_.heres.len()
-    let s = if n >= 1 { self_.heres[n - 1] } else { false }
-    self_.scope_ = s
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_super_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SuperNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
-        self_.on_block(self__cx, Option<prism.CallNode>.None, b.closing_loc(), b.body(), here)
-    }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) {
-        self_.scope_ = here
-        self_.visit(self__cx, b)
-    }
-}
-
-pub fn Checker.visit_forwarding_super_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ForwardingSuperNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    if node.block() is .Some(b) {
-        self_.on_block(self__cx, Option<prism.CallNode>.None, b.closing_loc(), b.body(), here)
-        self_.scope_ = here
-        self_.visit_block_node(self__cx, b)
-    }
-}
-
-pub fn Checker.visit_lambda_node(mut self_: Checker, self__cx: CheckerCx, node: prism.LambdaNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    self_.on_block(self__cx, Option<prism.CallNode>.None, node.closing_loc(), node.body(), here)
-    self_.scope_ = here
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_def_node(mut self_: Checker, self__cx: CheckerCx, node: prism.DefNode) needs { rx.Cache, std.sys.Env } {
-    if !self_.ignored.contains(range(node.as_node())) {
-        let base = node.def_keyword_loc().start()
-        let body = node_body(self__cx.file.source.raw, node.body(), false)
-        self_.check_indentation(self__cx, Option.Some(base), move body, false)
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_begin_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    let kw = node.begin_keyword_loc().is_some()
-    if kw { self_.on_kwbegin(self__cx, node, here) }
-    self_.on_rescue_ensure(self__cx, node)
-    let plain = node.rescue_clause().is_none() && node.ensure_clause().is_none()
-    self_.scope_ = kw && plain && here
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_rescue_node(mut self_: Checker, self__cx: CheckerCx, node: prism.RescueNode) needs { rx.Cache, std.sys.Env } {
-    let kw = node.keyword_loc().start()
-    let body = stmts_body(self__cx.file.source.raw, node.statements(), false)
-    self_.check_indentation(self__cx, Option.Some(kw), move body, false)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_rescue_modifier_node(mut self_: Checker, self__cx: CheckerCx, node: prism.RescueModifierNode) needs { rx.Cache, std.sys.Env } {
-    let kw = node.keyword_loc().start()
-    let body = Option.Some(single(self__cx.file.source.raw, node.rescue_expression(), false))
-    self_.check_indentation(self__cx, Option.Some(kw), move body, false)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_parentheses_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ParenthesesNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    let close = node.closing_loc().start()
-    if rn.cops.util.begins_its_line(self__cx.file.source, close) {
-        let open = node.opening_loc().start()
-        let ls = rn.cops.util.line_start_of(self__cx.file.source, open)
-        let first_non_space = (match ({
-            let o53_: Option<u64> = .None
-            let i54_: u64 = 0
-            for x52_ in self__cx.file.source.raw[ls..] {
-                let b = x52_
-                if (!rn.cops.util.is_space(b)) {
-                    o53_ = .Some(i54_)
-                    break
-                }
-                i54_ += 1
-            }
-            o53_
-        }) { .Some(p) => ls + p, .None => open })
-        let first = (match ({
-            let o56_: Option<prism.Node> = .None
-            for x55_ in paren_body(node.body()) {
-                o56_ = .Some(x55_)
-                break
-            }
-            o56_
-        }) { .Some(n) => Option.Some(single(self__cx.file.source.raw, n, here)), .None => Option<Body>.None })
-        self_.check_indentation(self__cx, Option.Some(first_non_space), move first, false)
-    }
-    self_.scope_ = here
-    self_.visit_below(self__cx, node.as_node())
-}
-
-/// `^(expr)`: Parser's `pin(begin(expr))`, a parenthesized `begin`.
-pub fn Checker.visit_pinned_expression_node(mut self_: Checker, self__cx: CheckerCx, node: prism.PinnedExpressionNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    let close = node.rparen_loc().start()
-    if rn.cops.util.begins_its_line(self__cx.file.source, close) {
-        let open = node.lparen_loc().start()
-        let ls = rn.cops.util.line_start_of(self__cx.file.source, open)
-        let first_non_space = (match ({
-            let o58_: Option<u64> = .None
-            let i59_: u64 = 0
-            for x57_ in self__cx.file.source.raw[ls..] {
-                let b = x57_
-                if (!rn.cops.util.is_space(b)) {
-                    o58_ = .Some(i59_)
-                    break
-                }
-                i59_ += 1
-            }
-            o58_
-        }) { .Some(p) => ls + p, .None => open })
-        let first = Option.Some(single(self__cx.file.source.raw, node.expression(), here))
-        self_.check_indentation(self__cx, Option.Some(first_non_space), move first, false)
-    }
-    self_.scope_ = here
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_for_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ForNode) needs { rx.Cache, std.sys.Env } {
-    let kw = node.for_keyword_loc().start()
-    let body = stmts_body(self__cx.file.source.raw, node.statements(), false)
-    self_.check_indentation(self__cx, Option.Some(kw), move body, false)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_while_node(mut self_: Checker, self__cx: CheckerCx, node: prism.WhileNode) needs { rx.Cache, std.sys.Env } {
-    if !node.is_begin_modifier() {
-        self_.on_while(self__cx, node.as_node(), range(node.as_node()).0)
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_until_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UntilNode) needs { rx.Cache, std.sys.Env } {
-    if !node.is_begin_modifier() {
-        self_.on_while(self__cx, node.as_node(), range(node.as_node()).0)
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_case_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CaseNode) needs { rx.Cache, std.sys.Env } {
-    let src = self__cx.file.source.raw
-    let last_kw = Option<u64>.None
-    for c in node.conditions().iter() {
-        if c.as_when_node() is .Some(w) {
-            let kw = w.when_keyword_loc().start()
-            last_kw = Option.Some(kw)
-            self_.check_indentation(self__cx, Option.Some(kw), stmts_body(src, w.statements(), false), false)
-        }
-    }
-    self_.check_indentation(self__cx, last_kw, else_body(src, node.else_clause(), false), false)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_case_match_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CaseMatchNode) needs { rx.Cache, std.sys.Env } {
-    let src = self__cx.file.source.raw
-    let last_kw = Option<u64>.None
-    for c in node.conditions().iter() {
-        if c.as_in_node() is .Some(w) {
-            let kw = w.in_keyword_loc().start()
-            last_kw = Option.Some(kw)
-            self_.check_indentation(self__cx, Option.Some(kw), stmts_body(src, w.statements(), false), false)
-        }
-    }
-    self_.check_indentation(self__cx, last_kw, else_body(src, node.else_clause(), false), false)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_if_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    self_.on_if(self__cx, node.as_node(), range(node.as_node()).0, here)
-    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
-    self_.visit(self__cx, node.predicate())
-    self_.scope_ = here
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-    if node.subsequent() is .Some(s) { self_.visit(self__cx, s) }
-}
-
-pub fn Checker.visit_unless_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) needs { rx.Cache, std.sys.Env } {
-    let here = self_.here_of(self__cx, node.as_node())
-    self_.on_if(self__cx, node.as_node(), range(node.as_node()).0, here)
-    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
-    self_.visit(self__cx, node.predicate())
-    self_.scope_ = here
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-    if node.else_clause() is .Some(s) { self_.visit(self__cx, s.as_node()) }
-}
-
-pub fn Checker.visit_else_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ElseNode) needs { rx.Cache, std.sys.Env } {
-    let owner = match self_.self_index(self__cx, node.as_node()) {
-        .Some(i) => rs.num.checked_sub(i, 1)
-        .None => rs.num.checked_sub(self_.stack.len(), 1)
-    }
-    self_.scope_ = (match owner { .Some(i) => ({
-        let o = self_.node_at(self__cx, i)
-        (o.as_if_node().is_some() || o.as_unless_node().is_some()) && self_.heres[i]
-    }), .None => false })
-    self_.visit_below(self__cx, node.as_node())
+/// Ruby's `Integer#/`.
+priv fn floored_quotient(dividend: i64, divisor: i64) -> i64 {
+    let quotient = dividend / divisor
+    if dividend % divisor != 0 && (dividend < 0) != (divisor < 0) { quotient - 1 } else { quotient }
 }
