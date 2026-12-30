@@ -11,25 +11,22 @@ test "inspect by external encoding" {
 }
 
 test "binary corrections" {
-    provide { std.sys.Host } {
-    let sq = EnforcedStyle.SingleQuotes
-    assert (binary_correction(b"\xe9t\xe9", sq)) == b"'\xe9t\xe9'"
-    assert (binary_correction(b"a\\\"\xe9", sq)) == b"'a\\\"\xe9'"
-    assert (binary_correction(b"\xe9", EnforcedStyle.DoubleQuotes)) == b"\"\\xE9\""
-    }
+    assert binary_correction(b"\xe9t\xe9", SQ, true) == b"'\xe9t\xe9'"
+    assert binary_correction(b"a\\\"\xe9", SQ, true) == b"'a\\\"\xe9'"
+    assert binary_correction(b"\xe9", DQ, true) == b"\"\\xE9\""
 }
 
-priv fn cfg(style: EnforcedStyle, cm: bool) -> Config {
-    Config { style, consistent_quotes_in_multiline: cm, ..Config.default() }
-}
+priv fn cfg(style: EnforcedStyle, consistent_in_multiline: bool) -> Configured { Configured { style, consistent_in_multiline, utf8_external: true } }
 
 test "severity and autocorrect overrides" {
     provide { prism.C, std.sys.Host } {
-        let c = Config { severity: rn.offense.Severity.Warning, autocorrect: false, ..Config.default() }
-        let src: [u8; 8] = b"x = \"a\"\n"
-        let result = prism.parse_latest(src)
-        let offs = check(src, result.node(), c)
+        // The runner applies them, to what the cop found.
+        let settings = rn.config.config.CopConfig { name: COP_NAME, params: Map.new() }
+        settings.params.insert(.Str("Severity"), .Str("warning"))
+        settings.params.insert(.Str("AutoCorrect"), .Bool(false))
+        let offs = run("x = \"a\"\n", cfg(SQ, false))
         assert (offs.len()) == 1
+        rn.runner.annotate.Overrides.of(settings, false).apply(mut offs[0])
         assert (offs[0].severity) == (rn.offense.Severity.Warning)
         assert (!offs[0].correctable)
         assert (offs[0].edits.is_empty())
@@ -40,16 +37,16 @@ priv const SQ: EnforcedStyle = EnforcedStyle.SingleQuotes
 
 priv const DQ: EnforcedStyle = EnforcedStyle.DoubleQuotes
 
-priv fn run(src: str, cfg: Config) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+priv fn run(src: str, cfg: Configured) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
     let result = prism.parse_latest(src)
     assert (result.errors().is_empty())
-    let offs = check(std.bytes.of_str(src), result.node(), cfg)
+    let offs = cfg.check(std.bytes.of_str(src), rn.cops.nodes.NodeIndex.build(result.node()), .Utf8)
     rn.offense.sort(mut offs)
     move offs
 }
 
 /// (1-based line, 0-based column, source, message) of each offense.
-priv fn offenses(src: str, cfg: Config) -> Vec<(u64, u64, str, str)> needs { prism.C, std.sys.Env } {
+priv fn offenses(src: str, cfg: Configured) -> Vec<(u64, u64, str, str)> needs { prism.C, std.sys.Env } {
     let idx = rn.source.LineIndex.new(std.bytes.of_str(src))
     let out: Vec<(u64, u64, str, str)> = []
     for o in run(src, cfg) {
@@ -59,23 +56,23 @@ priv fn offenses(src: str, cfg: Config) -> Vec<(u64, u64, str, str)> needs { pri
     move out
 }
 
-priv fn corrected(src: str, cfg: Config) -> str needs { prism.C, std.sys.Env } {
+priv fn corrected(src: str, cfg: Configured) -> str needs { prism.C, std.sys.Env } {
     std.text.from_utf8_lossy(rn.testing.apply(std.bytes.of_str(src), run(src, cfg)))
 }
 
-priv fn no_offenses(src: str, cfg: Config) needs { prism.C, std.sys.Env } {
+priv fn no_offenses(src: str, cfg: Configured) needs { prism.C, std.sys.Env } {
     assert (offenses(src, cfg)) == ([])
 }
 
-priv fn sources(src: str, cfg: Config) -> Vec<str> needs { prism.C, std.sys.Env } { [o.2.clone() for o in offenses(src, cfg)] }
+priv fn sources(src: str, cfg: Configured) -> Vec<str> needs { prism.C, std.sys.Env } { [o.2.clone() for o in offenses(src, cfg)] }
 
 /// Offense sources for a file in a magic-comment encoding, scanned as
 /// `investigate` does.
-priv fn encoded_offenses(raw: [u8], cfg: Config) -> Vec<Vec<u8>> needs { prism.C, std.sys.Env } {
+priv fn encoded_offenses(raw: [u8], cfg: Configured) -> Vec<Vec<u8>> needs { prism.C, std.sys.Env } {
     let source = rn.source.SourceFile.from_bytes("t.rb", raw.to_vec())
     let result = prism.parse_latest(raw)
     let src = mask_multibyte(source) ?? raw.to_vec()
-    [raw[o.begin..o.end].to_vec() for o in check_with(src, rn.cops.nodes.NodeIndex.build(result.node()), cfg, ValueEncoding.of(source))]
+    [raw[o.begin..o.end].to_vec() for o in cfg.check(src, rn.cops.nodes.NodeIndex.build(result.node()), ValueEncoding.of(source))]
 }
 
 test "multibyte trail bytes are not ascii" {

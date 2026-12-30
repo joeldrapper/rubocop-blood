@@ -12,19 +12,17 @@ priv const MSG_DOUBLE: str = "Prefer double-quoted strings unless you need singl
 
 priv const MSG_INCONSISTENT: str = "Inconsistent quote style."
 
-pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let cop = Config.default()
-    if options.get("EnforcedStyle") is .Some(value) {
-        cop.style = match value.as_str() {
-            .Some("single_quotes") => EnforcedStyle.SingleQuotes
-            .Some("double_quotes") => EnforcedStyle.DoubleQuotes
-            _ => return .Err("unsupported EnforcedStyle ${value.to_s()}")
-        }
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { std.sys.Env } {
+    let style: EnforcedStyle = match options.get("EnforcedStyle") {
+        .None | .Some(.Str("single_quotes")) => .SingleQuotes
+        .Some(.Str("double_quotes")) => .DoubleQuotes
+        .Some(other) => return .Err("unsupported EnforcedStyle ${other.to_s()}")
     }
-    // Upstream tests truthiness (`cop_config['ConsistentQuotesInMultiline']`).
-    if options.get("ConsistentQuotesInMultiline") is .Some(value) { cop.consistent_quotes_in_multiline = value.truthy() }
-    // `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(.StyleStringLiterals(Box.new(cop)))
+    .Ok(.StyleStringLiterals(Box.new(Configured {
+        style,
+        consistent_in_multiline: options.get("ConsistentQuotesInMultiline") is .Some(setting) && setting.truthy(),
+        utf8_external: utf8_external(),
+    })))
 }
 
 @derive(Copy, Eq)
@@ -34,24 +32,17 @@ pub enum EnforcedStyle {
 }
 
 @derive(Copy)
-pub struct Config {
+pub struct Configured {
     style: EnforcedStyle
-    consistent_quotes_in_multiline: bool
-    /// `Severity:` override; the department default is `convention`.
-    severity: rn.offense.Severity
-    /// `AutoCorrect: false` (or `disabled`): upstream then reports offenses as
-    /// not correctable and offers no edits.
-    autocorrect: bool
+    /// `ConsistentQuotesInMultiline`.
+    consistent_in_multiline: bool
+    utf8_external: bool
 }
 
-pub fn Config.default() -> Config {
-    Config { style: EnforcedStyle.SingleQuotes, consistent_quotes_in_multiline: false, severity: rn.offense.Severity.Convention, autocorrect: true }
-}
-
-pub fn Config.investigate(cop: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let encoding = ValueEncoding.of(file.source)
-    if mask_multibyte(file.source) is .Some(masked) { return check_with(masked, file.nodes(), cop, encoding) }
-    check_with(file.source.raw, file.nodes(), cop, encoding)
+    if mask_multibyte(file.source) is .Some(masked) { return cop.check(masked, file.nodes(), encoding) }
+    cop.check(file.source.raw, file.nodes(), encoding)
 }
 
 /// Upstream matches its regexps (`double_quotes_required?`, the `\`-newline
@@ -81,55 +72,34 @@ fn mask_multibyte(source: rn.source.SourceFile) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-/// Runs the cop over one parsed UTF-8 file.
-pub fn check(src: [u8], root: prism.Node, cop: Config) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    check_with(src, rn.cops.nodes.NodeIndex.build(root), cop, .Utf8)
-}
-
-/// A node we are inside of that changes what its strings report.
-@derive(Copy)
-struct Enclosing {
-    /// One past its subtree.
-    end: u32
-    /// An interpolation, rather than an ignored node.
-    interpolation: bool
-}
-
-fn check_with(src: [u8], nodes: rn.cops.nodes.NodeIndex, cop: Config, encoding: ValueEncoding) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let checker = Checker { src, cop, encoding, interpolations: 0, ignored: 0, offenses: [], seen: Set.new() }
-    let open: Vec<Enclosing> = []
+fn Configured.check(cop: Configured, src: [u8], nodes: rn.cops.nodes.NodeIndex, encoding: ValueEncoding) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    // Where the last node ends that `on_str` skips the strings of: a regexp,
+    // an interpolation or a `dstr` whose quotes were checked as a whole.
+    let skipped: u32 = 0
     for id in nodes.ids_of_any([.StringNode, .InterpolatedStringNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode, .EmbeddedStatementsNode]) {
-        while !open.is_empty() && id >= open[open.len() - 1].end {
-            if open[open.len() - 1].interpolation { checker.interpolations -= 1 } else { checker.ignored -= 1 }
-            open.truncate(open.len() - 1)
-        }
         let node = nodes.node(id)
-        match nodes.kind(id) {
-            .StringNode => { if node.as_string_node() is .Some(string) { checker.on_string(string) } }
-            .InterpolatedStringNode => {
-                if node.as_interpolated_string_node() is .Some(string) && checker.on_interpolated_string(string) {
-                    checker.ignored += 1
-                    open.push(Enclosing { end: nodes.end(id), interpolation: false })
-                }
+        let skips = match node.kind() {
+            .StringNode => {
+                if node.as_string_node() is .Some(string) && cop.check_string(src, string, id < skipped, encoding) is .Some(offense) { offenses.push(move offense) }
+                false
             }
-            .EmbeddedStatementsNode => {
-                if interpolation(nodes, id) {
-                    checker.interpolations += 1
-                    open.push(Enclosing { end: nodes.end(id), interpolation: true })
-                }
+            .InterpolatedStringNode => if cop.consistent_in_multiline && node.as_interpolated_string_node() is .Some(string) && quoted_parts(src, string) is .Some(parts) {
+                if cop.check_parts(src, string, parts) is .Some(offense) { offenses.push(move offense) }
+                true
+            } else {
+                false
             }
-            _ => {
-                checker.ignored += 1
-                open.push(Enclosing { end: nodes.end(id), interpolation: false })
-            }
+            .EmbeddedStatementsNode => is_interpolation(nodes, id)
+            _ => true
         }
+        if skips { skipped = std.num.max(skipped, nodes.end(id)) }
     }
-    let Checker { offenses, .. } = move checker
     move offenses
 }
 
 /// Whether the `#{}` is an interpolation for `inside_interpolation?`.
-priv fn interpolation(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+priv fn is_interpolation(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
     let .Some(parent) = nodes.parent(id) else { return false }
     match nodes.kind(parent) {
         .InterpolatedStringNode | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode => true
@@ -137,121 +107,69 @@ priv fn interpolation(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
     }
 }
 
-priv struct Checker {
-    src: [u8]
-    cop: Config
-    encoding: ValueEncoding
-    /// Depth of interpolations of `dstr`/`dsym`/`regexp` nodes we are in.
-    interpolations: u32
-    /// Depth of ignored nodes (regexps, inspected multiline `dstr`s).
-    ignored: u32
-    offenses: Vec<rn.offense.Offense>
-    /// RuboCop drops a second offense at an already reported range.
-    seen: Set<(u64, u64)>
-}
-
-priv fn Checker.add(mut checker: Checker, begin: u64, end: u64, message: str, correctable: bool, move edits: Vec<rn.offense.Edit>) {
-    if !checker.seen.insert((begin, end)) { return }
-    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).with_severity(checker.cop.severity)
-    if correctable && checker.cop.autocorrect { offense = (move offense).corrected_by(move edits) }
-    checker.offenses.push(move offense)
-}
-
-priv fn Checker.message(checker: Checker) -> str from {} {
-    match checker.cop.style {
+priv fn Configured.message(cop: Configured) -> str from {} {
+    match cop.style {
         .SingleQuotes => MSG_SINGLE
         .DoubleQuotes => MSG_DOUBLE
     }
 }
 
-/// A delimited `StringNode`: Parser `str` (`on_str`), or a multi-line `dstr`.
-priv fn Checker.on_string(mut checker: Checker, node: prism.StringNode) needs { std.sys.Env } {
-    let .Some(opening) = node.opening_loc() else { return }
-    let opening = opening.as_slice()
-    // Heredocs have no `loc.begin`; `?a` and `%q()` never have wrong quotes.
-    if opening != b"'" && opening != b"\"" { return }
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
+/// A delimited `StringNode`: Parser's `str` (`on_str`), or a multi-line `dstr`.
+priv fn Configured.check_string(cop: Configured, src: [u8], node: prism.StringNode, skipped: bool, encoding: ValueEncoding) -> Option<rn.offense.Offense> {
+    // Heredocs have no `loc.begin`; `?a` and `%q()` never have wrong quotes,
+    // nor do the quotes of the style itself.
+    let begin = node.opening_loc()?.start()
+    let wrong: u8 = if cop.style == .SingleQuotes { '"' } else { '\'' }
+    if src[begin] != wrong { return .None }
+    let end = node.location().end()
     let content = node.content_loc()
-    let interpolating = opening == b"\""
-    if several_lines(checker.src, content.start(), content.end(), interpolating) {
-        // Parser: `(dstr (str ...) (str ...))` with the quotes on the `dstr`.
-        if checker.cop.consistent_quotes_in_multiline {
-            let children: Vec<Child> = [Child { kind: .Str, opening: .None, source } for source in line_chunks(checker.src, content.start(), content.end(), interpolating)]
-            if offends(checker.src, checker.cop.style, opening, children) { checker.add_uncorrectable(begin, end) }
-        }
-        return
+    let interpolating = wrong == '"'
+    if several_lines(src, content.start(), content.end(), interpolating) {
+        // Parser: `(dstr (str ...) (str ...))` with the quotes on the `dstr`,
+        // for which `StringLiteralCorrector` does nothing: not correctable.
+        if !cop.consistent_in_multiline { return .None }
+        let children: Vec<Child> = [Child { kind: .Str, opening: .None, source } for source in line_chunks(src, content.start(), content.end(), interpolating)]
+        if !offends(src, cop.style, src[begin..begin + 1], children) { return .None }
+        return .Some(rn.offense.Offense.new(COP_NAME, cop.message(), begin, end))
     }
-    if checker.ignored > 0 || checker.interpolations > 0 || !wrong_quotes(checker.src[begin..end], checker.cop.style) { return }
+    if skipped || !wrong_quotes(src[begin..end], cop.style) { return .None }
     let edits: Vec<rn.offense.Edit> = []
-    if node_correction(node, checker.encoding, checker.cop.style) is .Some(replacement) {
-        edits.push(rn.offense.Edit.replace(begin, end, move replacement))
-    }
-    checker.add(begin, end, checker.message(), true, move edits)
+    if replacement_of(node, encoding, cop.style, cop.utf8_external) is .Some(replacement) { edits.push(rn.offense.Edit.replace(begin, end, move replacement)) }
+    .Some(rn.offense.Offense.new(COP_NAME, cop.message(), begin, end).corrected_by(move edits))
 }
 
-/// `StringLiteralCorrector` does nothing for a `dstr`: not correctable.
-priv fn Checker.add_uncorrectable(mut checker: Checker, begin: u64, end: u64) {
-    checker.add(begin, end, checker.message(), false, [])
+/// The children of a `dstr` whose quotes `on_dstr` compares, which it then
+/// ignores. `None` where it returns early or raises.
+priv fn quoted_parts(src: [u8], node: prism.InterpolatedStringNode) -> Option<Vec<Child>> {
+    if node.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") { return .None }
+    let parts = [child_of(src, part) for part in node.parts().iter()]
+    // `detect_quote_styles`: `c.loc.begin` raises for a heredoc child, and
+    // `nil.source` when only some children have a begin.
+    if parts.any({ part => part.kind == .Other || part.kind == .Heredoc }) { return .None }
+    let opened = parts.count({ part => part.opening.is_some() })
+    if opened == 0 && node.opening_loc().is_none() || opened > 0 && opened < parts.len() { return .None }
+    .Some(move parts)
 }
 
-/// Returns whether the node is now ignored.
-priv fn Checker.on_interpolated_string(mut checker: Checker, node: prism.InterpolatedStringNode) -> bool {
-    if !checker.cop.consistent_quotes_in_multiline { return false }
-    if node.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") { return false }
-    checker.on_dstr(node)
-}
-
-/// Upstream `on_dstr` for a non-heredoc `InterpolatedStringNode`.
-priv fn Checker.on_dstr(mut checker: Checker, node: prism.InterpolatedStringNode) -> bool {
-    let parts = node.parts()
-    let children: Vec<Child> = []
-    let opened: u64 = 0
-    for i in 0..parts.len() {
-        let child = child_of(checker.src, parts.at(i))
-        // `detect_quote_styles`: `c.loc.begin` raises for a heredoc child.
-        if child.kind == .Other || child.kind == .Heredoc { return false }
-        if child.opening is .Some(_) { opened += 1 }
-        children.push(child)
-    }
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    let quote: (u64, u64) = if opened == 0 {
-        let .Some(opening) = node.opening_loc() else { return false }
-        (opening.start(), opening.end())
+/// `on_dstr` for a non-heredoc with these [quoted_parts].
+priv fn Configured.check_parts(cop: Configured, src: [u8], node: prism.InterpolatedStringNode, parts: [Child]) -> Option<rn.offense.Offense> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    let quote = if !parts.is_empty() && parts[0].opening is .Some((from, to)) {
+        src[from..to]
     } else {
-        // `nil.source` raises when only some children have a begin.
-        if opened < children.len() { return false }
-        let first = children[0].opening ?? (0, 0)
-        for child in children {
-            let (from, to) = child.opening ?? (0, 0)
-            if checker.src[from..to] != checker.src[first.0..first.1] {
-                checker.add(begin, end, MSG_INCONSISTENT, false, [])
-                return true
-            }
-        }
-        first
+        let opening = node.opening_loc()?
+        src[opening.start()..opening.end()]
     }
-    if offends(checker.src, checker.cop.style, checker.src[quote.0..quote.1], children) { checker.add_uncorrectable(begin, end) }
-    true
+    let consistent = std.slice.all(parts, { part => !(part.opening is .Some((from, to))) || src[from..to] == quote })
+    if !consistent { return .Some(rn.offense.Offense.new(COP_NAME, MSG_INCONSISTENT.clone(), begin, end)) }
+    if offends(src, cop.style, quote, parts) { .Some(rn.offense.Offense.new(COP_NAME, cop.message(), begin, end)) } else { .None }
 }
 
 /// Whether a multiline literal quoted by `quote` has the wrong quotes.
 priv fn offends(src: [u8], style: EnforcedStyle, quote: [u8], children: [Child]) -> bool {
     match style {
-        .DoubleQuotes if quote == b"'" => {
-            for child in children {
-                if !wrong_quotes(src[child.source.0..child.source.1], style) { return false }
-            }
-            true
-        }
-        .SingleQuotes if quote == b"\"" => {
-            for child in children {
-                if child.kind == .Dstr || double_quotes_required(src[child.source.0..child.source.1]) { return false }
-            }
-            true
-        }
-        _ => false
+        .DoubleQuotes => quote == b"'" && std.slice.all(children, { child => wrong_quotes(src[child.source.0..child.source.1], style) })
+        .SingleQuotes => quote == b"\"" && !std.slice.any(children, { child => child.kind == .Dstr || double_quotes_required(src[child.source.0..child.source.1]) })
     }
 }
 
@@ -405,17 +323,36 @@ pub fn ValueEncoding.of(source: rn.source.SourceFile) -> ValueEncoding {
 /// `StringNode`, as the bytes upstream's corrector holds (UTF-8, or the value's
 /// own bytes in a binary source).
 pub fn node_correction(node: prism.StringNode, encoding: ValueEncoding, style: EnforcedStyle) -> Option<Vec<u8>> needs { std.sys.Env } {
+    replacement_of(node, encoding, style, utf8_external())
+}
+
+/// [node_correction] with `Encoding.default_external` known.
+priv fn replacement_of(node: prism.StringNode, encoding: ValueEncoding, style: EnforcedStyle, utf8_external: bool) -> Option<Vec<u8>> {
     let value = node.unescaped()
-    if std.bytes.is_ascii(value) { return correction(value, style) }
+    if is_plain(value) {
+        let quote: u8 = if style == .SingleQuotes { '\'' } else { '"' }
+        let replacement: Vec<u8> = Vec.with_capacity(value.len() + 2)
+        replacement.push(quote)
+        replacement.push_bytes(value)
+        replacement.push(quote)
+        return .Some(move replacement)
+    }
+    if std.bytes.is_ascii(value) { return correction(value, style, utf8_external) }
     match encoding {
-        .Utf8 => correction(value, style)
-        .Binary => .Some(binary_correction(value, style))
+        .Utf8 => correction(value, style, utf8_external)
+        .Binary => .Some(binary_correction(value, style, utf8_external))
         .Transcoded(source) => {
             let content = node.content_loc()
             let quote = node.opening_loc()?.as_slice()[0].to_u32()
-            correction(unescape(source.text(content.start(), content.end()), quote), style)
+            correction(unescape(source.text(content.start(), content.end()), quote), style, utf8_external)
         }
     }
+}
+
+/// Whether a value is the same between either quotes: printable ASCII with
+/// nothing to escape.
+priv fn is_plain(value: [u8]) -> bool {
+    std.slice.all(value, { b => b >= ' ' && b <= '~' && !(b is '"' | '\'' | '\\' | '#') })
 }
 
 /// An offending literal's only escapes are `\\` and an escaped quote (anything
@@ -439,14 +376,13 @@ priv fn unescape(text: str, quote: u32) -> str {
 
 /// The replacement for a UTF-8 `str` with value `value`, or `None` for invalid
 /// UTF-8.
-priv fn correction(value: [u8], style: EnforcedStyle) -> Option<Vec<u8>> needs { std.sys.Env } {
+priv fn correction(value: [u8], style: EnforcedStyle, utf8_external: bool) -> Option<Vec<u8>> {
     let text = rs.bytes.utf8(value)?
-    let utf8 = utf8_external()
-    let inspected = inspect(text, utf8)
+    let inspected = inspect(text, utf8_external)
     if style == .SingleQuotes {
         // `Util#to_string_literal`: `needs_escaping? && compatible_external_encoding_for?`.
         let escaped = unescape_quotes(inspected[1..inspected.len() - 1].clone())
-        if !double_quotes_required(escaped) || !(utf8 || std.bytes.is_ascii(value)) {
+        if !double_quotes_required(escaped) || !(utf8_external || std.bytes.is_ascii(value)) {
             let doubled = std.text.replace(text, "\\", "\\\\")
             return .Some(std.bytes.of_str("'${unescape_quotes(doubled)}'"))
         }
@@ -461,11 +397,11 @@ priv fn unescape_quotes(s: str) -> str from {} { std.text.replace(s, "\\\"", "\"
 /// every non-ASCII byte, and `Util#to_string_literal` single-quotes the raw
 /// bytes unless the inspected form needs escaping and the bytes are valid UTF-8
 /// (`compatible_external_encoding_for?`).
-fn binary_correction(value: [u8], style: EnforcedStyle) -> Vec<u8> needs { std.sys.Env } {
+fn binary_correction(value: [u8], style: EnforcedStyle, utf8_external: bool) -> Vec<u8> {
     let inspected = binary_inspect(value)
     if style == .DoubleQuotes { return std.bytes.of_str(inspected) }
     let escaped = unescape_quotes(inspected[1..inspected.len() - 1].clone())
-    let compatible = if utf8_external() { rs.bytes.utf8(value) is .Some(_) } else { std.bytes.is_ascii(value) }
+    let compatible = if utf8_external { rs.bytes.utf8(value) is .Some(_) } else { std.bytes.is_ascii(value) }
     if double_quotes_required(escaped) && compatible { return std.bytes.of_str(inspected) }
     let out: Vec<u8> = ['\'']
     let i: u64 = 0
